@@ -269,7 +269,6 @@ def render_gno(v: dict) -> str:
     lines.append("\t\t}")
     lines.append("\t}")
     lines.append("}")
-    lines.append("")
     return "\n".join(lines) + "\n"
 
 

@@ -119,6 +119,14 @@ def validate_address(value: str, name: str) -> None:
         err(f"{name} must be ASCII")
     if not is_lowercase_bech32(value):
         err(f"{name} must be canonical lowercase bech32")
+    # Gno address: hrp "g" + 20-byte payload (38 chars) + 6-char checksum = 40 chars total.
+    if not value.startswith("g1") or len(value) != 40:
+        err(f"{name} is not a valid address")
+    pos = value.rfind("1")
+    hrp = value[:pos]
+    data_part = value[pos + 1:]
+    if hrp != "g" or len(data_part) != 38:
+        err(f"{name} is not a valid address")
     if not bech32_verify(value):
         err(f"{name} is not a valid address")
 
@@ -160,7 +168,7 @@ def validate_record(r: Record) -> None:
     validate_address(r.player_b, "player_b")
     if r.player_a == r.player_b:
         err("player addresses must differ")
-    if r.outcome not in (OUTCOME_PLAYER_A_WIN, OUTCOME_PLAYER_B_WIN, OUTCOME_DRAW):
+    if not isinstance(r.outcome, int) or isinstance(r.outcome, bool) or r.outcome not in (OUTCOME_PLAYER_A_WIN, OUTCOME_PLAYER_B_WIN, OUTCOME_DRAW):
         err("invalid outcome")
 
 def encode_record(r: Record) -> bytes:
@@ -246,7 +254,7 @@ def _read_u8_string(b: bytes, off: int, min_len: int, max_len: int, name: str) -
 
 
 def decode_record_hex(hex_str: str) -> Record:
-    return decode_record(decode_hex(hex_str))
+    return decode_record(decode_hex_max(hex_str, MAX_RECORD_BYTES, "record_hex"))
 
 
 def encode_hex(b: bytes) -> str:
@@ -264,8 +272,47 @@ def decode_hex(s: str) -> bytes:
             err("invalid hex character")
     try:
         return bytes.fromhex(s)
-    except ValueError as e:
+    except ValueError:
         err("invalid hex")
+
+
+def decode_hex_fixed(s: str, expected_len: int, name: str) -> bytes:
+    if not isinstance(s, str):
+        err(f"{name} must be string")
+    expected_chars = expected_len * 2
+    if len(s) != expected_chars:
+        err(f"invalid {name} length")
+    b = decode_hex(s)
+    if len(b) != expected_len:
+        err(f"invalid {name} length")
+    return b
+
+
+def decode_hex_max(s: str, max_len: int, name: str) -> bytes:
+    if not isinstance(s, str):
+        err(f"{name} must be string")
+    if len(s) > max_len * 2:
+        err(f"{name} too large")
+    b = decode_hex(s)
+    if len(b) > max_len:
+        err(f"{name} too large")
+    return b
+
+
+def parse_ascii_uint(s: str, name: str, min_value: int, max_value: int) -> int:
+    if not isinstance(s, str):
+        err(f"{name} must be string")
+    if len(s) < 1 or len(s) > 19:
+        err(f"{name} must be canonical decimal string")
+    if s[0] == "0":
+        err(f"{name} must be canonical decimal string")
+    for c in s:
+        if c < "0" or c > "9":
+            err(f"{name} must be canonical decimal string")
+    n = int(s, 10)
+    if n < min_value or n > max_value:
+        err(f"{name} out of range")
+    return n
 
 # Merkle (Tendermint simple merkle, matching crypto/merkle.HashFromByteSlices)
 
@@ -447,21 +494,12 @@ def parse_manifest_json(text: str) -> dict:
         err("invalid manifest format")
     validate_chain_id(v["chain_id"])
     validate_producer(v["producer"])
-    epoch = v["epoch"]
-    if not isinstance(epoch, str) or not epoch.isdigit() or epoch.startswith("0") and epoch != "0":
-        # canonical decimal string: no leading zeros except "0" which is invalid epoch anyway
-        # but be strict: "1" ok, "01" bad
-        err("epoch must be canonical decimal string")
-    epoch_n = int(epoch, 10)
-    if epoch_n < 1 or epoch_n > MAX_EPOCH:
-        err("epoch out of range")
+    epoch_n = parse_ascii_uint(v["epoch"], "epoch", 1, MAX_EPOCH)
     count = v["count"]
     if not isinstance(count, int) or isinstance(count, bool) or count < 1 or count > MAX_LEAF_COUNT:
         err("invalid count")
     root = v["root"]
-    root_b = decode_hex(root)
-    if len(root_b) != 32:
-        err("invalid root length")
+    root_b = decode_hex_fixed(root, 32, "root")
     records = v["records"]
     if not isinstance(records, list):
         err("records must be array")
@@ -469,19 +507,19 @@ def parse_manifest_json(text: str) -> dict:
         err("record count mismatch")
     seen_match = set()
     decoded_records = []
+    rec_bytes = []
     for i, rec_hex in enumerate(records):
         if not isinstance(rec_hex, str):
             err("record must be hex string")
-        rec = decode_record_hex(rec_hex)
-        # domain checks
+        rb = decode_hex_max(rec_hex, MAX_RECORD_BYTES, "record")
+        rec = decode_record(rb)
         if rec.chain_id != v["chain_id"] or rec.producer != v["producer"] or rec.epoch != epoch_n or rec.ordinal != i:
             err("record domain mismatch")
         if rec.match_id in seen_match:
             err("duplicate match_id")
         seen_match.add(rec.match_id)
         decoded_records.append(rec)
-    # verify root matches
-    rec_bytes = [decode_hex(h) for h in records]
+        rec_bytes.append(rb)
     computed = compute_root(rec_bytes)
     if computed != root_b:
         err("manifest root mismatch")
@@ -527,21 +565,16 @@ def parse_receipt_json(text: str) -> dict:
         err("invalid receipt format")
     validate_chain_id(v["chain_id"])
     validate_producer(v["producer"])
-    epoch = v["epoch"]
-    if not isinstance(epoch, str) or not epoch.isdigit() or (epoch.startswith("0") and epoch != "0"):
-        err("epoch must be canonical decimal string")
-    epoch_n = int(epoch, 10)
-    if epoch_n < 1 or epoch_n > MAX_EPOCH:
-        err("epoch out of range")
+    epoch_n = parse_ascii_uint(v["epoch"], "epoch", 1, MAX_EPOCH)
     ordinal = v["ordinal"]
     if not isinstance(ordinal, int) or isinstance(ordinal, bool) or ordinal < 0 or ordinal > MAX_LEAF_COUNT - 1:
         err("invalid ordinal")
-    record_b = decode_hex(v["record"])
+    record_b = decode_hex_max(v["record"], MAX_RECORD_BYTES, "record")
     rec = decode_record(record_b)
     if rec.chain_id != v["chain_id"] or rec.producer != v["producer"] or rec.epoch != epoch_n or rec.ordinal != ordinal:
         err("receipt domain mismatch")
-    proof_b = decode_hex(v["proof"])
-    if len(proof_b) % 32 != 0 or len(proof_b) > MAX_PROOF_BYTES:
+    proof_b = decode_hex_max(v["proof"], MAX_PROOF_BYTES, "proof")
+    if len(proof_b) % 32 != 0:
         err("invalid proof length")
     return {
         "format": v["format"],

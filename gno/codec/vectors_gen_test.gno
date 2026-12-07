@@ -197,4 +197,3 @@ func TestGoldenBatches(t *testing.T) {
 		}
 	}
 }
-

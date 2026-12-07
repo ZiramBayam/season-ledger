@@ -79,6 +79,9 @@ class TestDecodeRejects(unittest.TestCase):
             sc.decode_hex(" " + v)
         with self.assertRaises(sc.CodecError):
             sc.decode_hex("0x" + v)
+        # oversize record hex rejected before decode
+        with self.assertRaises(sc.CodecError):
+            sc.decode_record_hex("00" * (sc.MAX_RECORD_BYTES + 1))
 
     def test_reject_trailing_bytes(self):
         b = self.base_record_bytes() + b"\x00"
@@ -141,11 +144,28 @@ class TestDecodeRejects(unittest.TestCase):
             sc.encode_record(sc.Record(r.chain_id, r.producer, r.epoch, r.ordinal, r.match_id, r.player_a.upper(), r.player_b, r.outcome))
         with self.assertRaises(sc.CodecError):
             sc.encode_record(sc.Record(r.chain_id, r.producer, r.epoch, r.ordinal, r.match_id, r.player_a, r.player_a, r.outcome))
+        # wrong HRP but valid bech32 checksum/length-ish shape
+        with self.assertRaises(sc.CodecError):
+            sc.encode_record(sc.Record(r.chain_id, r.producer, r.epoch, r.ordinal, r.match_id, "x1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqxa06sl", r.player_b, r.outcome))
+        # wrong data length but valid bech32 checksum
+        with self.assertRaises(sc.CodecError):
+            sc.encode_record(sc.Record(r.chain_id, r.producer, r.epoch, r.ordinal, r.match_id, "g1q6534q9", r.player_b, r.outcome))
 
     def test_reject_bad_epoch(self):
         r = sc.decode_record_hex(load_vectors()["bootstrap"]["record0_hex"])
         with self.assertRaises(sc.CodecError):
             sc.encode_record(sc.Record(r.chain_id, r.producer, 0, r.ordinal, r.match_id, r.player_a, r.player_b, r.outcome))
+        with self.assertRaises(sc.CodecError):
+            sc.encode_record(sc.Record(r.chain_id, r.producer, True, r.ordinal, r.match_id, r.player_a, r.player_b, r.outcome))
+        with self.assertRaises(sc.CodecError):
+            sc.encode_record(sc.Record(r.chain_id, r.producer, 1.0, r.ordinal, r.match_id, r.player_a, r.player_b, r.outcome))
+
+    def test_reject_bad_outcome_type(self):
+        r = sc.decode_record_hex(load_vectors()["bootstrap"]["record0_hex"])
+        with self.assertRaises(sc.CodecError):
+            sc.encode_record(sc.Record(r.chain_id, r.producer, r.epoch, r.ordinal, r.match_id, r.player_a, r.player_b, True))
+        with self.assertRaises(sc.CodecError):
+            sc.encode_record(sc.Record(r.chain_id, r.producer, r.epoch, r.ordinal, r.match_id, r.player_a, r.player_b, 1.0))
 
     def test_reject_oversized_record_bytes(self):
         # craft by making producer huge is blocked by field max; total max also guarded
@@ -225,6 +245,22 @@ class TestManifestReceipt(unittest.TestCase):
         m3["root"] = "00" * 32
         with self.assertRaises(sc.CodecError):
             sc.parse_manifest_json(json.dumps(m3))
+        m4 = json.loads(v["manifest"]["json"])
+        m4["epoch"] = "01"
+        with self.assertRaises(sc.CodecError):
+            sc.parse_manifest_json(json.dumps(m4))
+        m5 = json.loads(v["manifest"]["json"])
+        m5["epoch"] = "१"  # non-ascii digit
+        with self.assertRaises(sc.CodecError):
+            sc.parse_manifest_json(json.dumps(m5))
+        m6 = json.loads(v["manifest"]["json"])
+        m6["root"] = "AB" * 32
+        with self.assertRaises(sc.CodecError):
+            sc.parse_manifest_json(json.dumps(m6))
+        m7 = json.loads(v["manifest"]["json"])
+        m7["records"][0] = "00" * (sc.MAX_RECORD_BYTES + 1)
+        with self.assertRaises(sc.CodecError):
+            sc.parse_manifest_json(json.dumps(m7))
 
     def test_receipt_rejects_domain_mismatch(self):
         v = load_vectors()
@@ -232,6 +268,22 @@ class TestManifestReceipt(unittest.TestCase):
         r["ordinal"] = 1
         with self.assertRaises(sc.CodecError):
             sc.parse_receipt_json(json.dumps(r))
+        r2 = dict(v["receipt"])
+        r2["epoch"] = "01"
+        with self.assertRaises(sc.CodecError):
+            sc.parse_receipt_json(json.dumps(r2))
+        r3 = dict(v["receipt"])
+        r3["epoch"] = "¹"
+        with self.assertRaises(sc.CodecError):
+            sc.parse_receipt_json(json.dumps(r3))
+        r4 = dict(v["receipt"])
+        r4["proof"] = "AB"
+        with self.assertRaises(sc.CodecError):
+            sc.parse_receipt_json(json.dumps(r4))
+        r5 = dict(v["receipt"])
+        r5["record"] = "00" * (sc.MAX_RECORD_BYTES + 1)
+        with self.assertRaises(sc.CodecError):
+            sc.parse_receipt_json(json.dumps(r5))
 
 
 if __name__ == "__main__":

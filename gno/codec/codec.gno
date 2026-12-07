@@ -128,7 +128,7 @@ func DecodeRecord(b []byte) (Record, error) {
 }
 
 func DecodeRecordHex(hex string) (Record, error) {
-	b, err := DecodeHex(hex)
+	b, err := DecodeHexMax(hex, MaxRecordBytes, "record_hex")
 	if err != nil {
 		return Record{}, err
 	}
@@ -233,6 +233,10 @@ func validateAddress(a address, name string) error {
 	}
 	if !isCanonicalBech32(s) {
 		return errf(name + " must be canonical lowercase bech32")
+	}
+	// Gno user addresses are bech32 HRP "g" with 20-byte payload.
+	if len(s) != 40 || s[0] != 'g' || s[1] != '1' {
+		return errf(name + " is not a valid address")
 	}
 	if !a.IsValid() {
 		return errf(name + " is not a valid address")

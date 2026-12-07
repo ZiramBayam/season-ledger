@@ -29,6 +29,20 @@ func DecodeHex(s string) ([]byte, error) {
 	return out, nil
 }
 
+func DecodeHexMax(s string, maxBytes int, name string) ([]byte, error) {
+	if len(s) > maxBytes*2 {
+		return nil, errf(name + " too large")
+	}
+	b, err := DecodeHex(s)
+	if err != nil {
+		return nil, err
+	}
+	if len(b) > maxBytes {
+		return nil, errf(name + " too large")
+	}
+	return b, nil
+}
+
 func fromHexChar(c byte) (byte, bool) {
 	switch {
 	case c >= '0' && c <= '9':

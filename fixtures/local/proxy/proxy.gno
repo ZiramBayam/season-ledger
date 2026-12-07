@@ -1,7 +1,7 @@
 package seasonproxy
 
 import (
-	seasonresults "gno.land/r/dev/seasonresults/v1"
+	seasonresults "gno.land/r/g1q7t8nj2uerseu8vv6l9sygr8rerm4xkwz23jve/seasonresults/v1"
 )
 
 // AttemptOpen forwards to the results realm from a code realm. The results

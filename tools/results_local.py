@@ -128,7 +128,8 @@ def run(work):
     proxy_dir = work / "proxy"
     proxy_dir.mkdir()
     for path in (ROOT / "fixtures/local/proxy").iterdir():
-        text = path.read_text().replace("gno.land/r/dev/", f"gno.land/r/{accounts['operator']}/")
+        text = path.read_text().replace(namespace, accounts["operator"])
+        text = text.replace("gno.land/r/dev/", f"gno.land/r/{accounts['operator']}/")
         (proxy_dir / path.name).write_text(text)
 
     node_log = (work / "node.log").open("w")
@@ -189,16 +190,44 @@ def run(work):
             fields += ["-args", str(value)]
         return tx("call", fields, role=role, success=success, simulate=simulate)
 
+    def account_ready(address):
+        try:
+            result = request(
+                "abci_query",
+                {"path": json.dumps("auth/accounts/" + address)},
+            )["response"]
+            base = result.get("ResponseBase", result)
+            if base.get("Error") or not base.get("Data"):
+                return False
+            return base64.b64decode(base["Data"]) not in (b"", b"null")
+        except (OSError, TimeoutError, KeyError, ValueError):
+            return False
+
+    def node_ready():
+        try:
+            status = request("status")
+            if status["node_info"]["network"] != CHAIN_ID:
+                return False
+            height = int(status["sync_info"]["latest_block_height"])
+            if height < 1:
+                return False
+            return all(account_ready(accounts[role]) for role in ("operator", "outside"))
+        except (OSError, TimeoutError, KeyError, ValueError):
+            return False
+
     try:
-        for _ in range(60):
+        height = 0
+        for _ in range(120):
             assert node.poll() is None, "gnodev stopped before ready"
-            try:
-                if request("status")["node_info"]["network"] == CHAIN_ID:
-                    break
-            except (OSError, TimeoutError):
-                time.sleep(0.5)
+            if node_ready():
+                height = int(request("status")["sync_info"]["latest_block_height"])
+                break
+            time.sleep(0.5)
         else:
-            raise TimeoutError("local RPC did not come up")
+            raise TimeoutError(
+                "local RPC did not reach a committed height with initialized accounts"
+            )
+        print(f"ready: committed height={height}; auth accounts available", flush=True)
 
         tx("addpkg", ["-pkgpath", codec_path, "-pkgdir", str(work / "codec")])
         tx("addpkg", ["-pkgpath", producer, "-pkgdir", str(work / "results")])
@@ -244,7 +273,15 @@ def run(work):
         while int(request("status")["sync_info"]["latest_block_height"]) < target:
             assert time.time() < deadline, "prune height not reached"
             time.sleep(0.5)
-        call("Prune", 1)
+        prune_output = call("Prune", 1)
+        unlock = next(
+            (line for line in prune_output.splitlines() if line.startswith("EVENTS:")), "",
+        )
+        assert unlock, prune_output[-1200:]
+        assert re.search(r'"bytes_delta":\s*-\d+', unlock), unlock
+        assert re.search(r'"fee_refund":\s*\{', unlock), unlock
+        assert re.search(r'"refund_withheld":\s*(?:true|false)', unlock), unlock
+        print(f"prune storage unlock: {unlock}", flush=True)
 
         after = read("EpochJSON(1)")
         assert after["status"] == "pruned" and after["root"] == before["root"]

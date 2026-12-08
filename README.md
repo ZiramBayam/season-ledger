@@ -204,6 +204,151 @@ Package pages, still waiting for signing and activation:
 No password was entered and no real deployment was executed while preparing
 this section.
 
+## Onyx smoke test
+
+Manual smoke test after the three packages are deployed: open one round, append
+one match, seal it, export and confirm the manifest, prune the epoch, and claim
+the winner's receipt. Only the owner's local `gnokey` signs, and the password is
+typed at the prompt; never put a password, mnemonic, or key in a script, log, or
+this repository.
+
+`EPOCH=1` assumes a fresh producer with no earlier epochs. Keep `$OPERATOR`,
+`$PLAYER_A`, `$PLAYER_B`, and `$PLAYER_KEY` distinct: `realmpin` operates,
+`PLAYER_A` wins the appended match (`outcome=1`), and `PLAYER_KEY` is the local
+`gnokey` key name for `PLAYER_A`. Run every transaction twice: first with
+`MODE=only`, review the `INFO` gas/fee lines and `EVENTS`, raise the caps if
+needed, then set `MODE=test` to broadcast manually. Set `MODE=only` again before
+each new transaction, and keep every `TX HASH` and raw `EVENTS` output.
+
+1. Configure the shell and the call wrapper. The caps are starting limits:
+
+   ```bash
+   RPC="https://rpc.onyx.testnets.gno.land:443"
+   NAMESPACE="g1q7t8nj2uerseu8vv6l9sygr8rerm4xkwz23jve"
+   PRODUCER="gno.land/r/$NAMESPACE/seasonresults/v1"
+   QUALIFICATION="gno.land/r/$NAMESPACE/seasonqualification/v1"
+   OPERATOR="realmpin"
+   EPOCH=1
+   PLAYER_A="<player-a address>"
+   PLAYER_B="<player-b address>"
+   PLAYER_KEY="<gnokey key name for PLAYER_A>"
+
+   MODE=only
+   GAS_WANTED=100000000
+   GAS_FEE=1000000ugnot
+   MAX_DEPOSIT=100000000ugnot
+
+   onyx_call() {
+     local realm="$1" method="$2" signer="$3"
+     shift 3
+     gnokey maketx call -remote "$RPC" -chainid onyx-1 -broadcast -simulate "$MODE" \
+       -gas-wanted "$GAS_WANTED" -gas-fee "$GAS_FEE" -max-deposit "$MAX_DEPOSIT" \
+       -pkgpath "$realm" -func "$method" "$@" "$signer"
+   }
+   ```
+
+2. Open, append, and seal:
+
+   ```bash
+   onyx_call "$PRODUCER" Open "$OPERATOR"
+   onyx_call "$PRODUCER" Append "$OPERATOR" \
+     -args "$EPOCH" -args smoke-01 \
+     -args "$PLAYER_A" -args "$PLAYER_B" -args 1
+   ```
+
+   Before sealing, check that `RecordsJSON` and the producer page on GnoWeb
+   (<https://onyx.testnets.gno.land/r/$NAMESPACE/seasonresults/v1>) show exactly
+   one record with `smoke-01`, both player addresses, and outcome `1`. Do not
+   retry an ambiguous `Append`; wait until its transaction is indexed or it
+   matches a known result.
+
+   ```bash
+   onyx_call "$PRODUCER" Seal "$OPERATOR" -args "$EPOCH"
+   gnokey query vm/qeval_json --remote "$RPC" --data "$PRODUCER.EpochJSON($EPOCH)"
+   gnokey query vm/qeval_json --remote "$RPC" --data "$PRODUCER.RecordsJSON($EPOCH,0,16)"
+   ```
+
+3. Export, confirm, and prune:
+
+   ```bash
+   python3 tools/seasonarchive.py export \
+     --rpc "$RPC" --chain-id onyx-1 --producer "$PRODUCER" \
+     --epoch "$EPOCH" --out manifest.json
+   cp manifest.json mirror.json
+   cmp manifest.json mirror.json
+   sha256sum manifest.json mirror.json
+   ROOT="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["root"])' mirror.json)"
+   DIGEST="$(sha256sum mirror.json | cut -d' ' -f1)"
+   ```
+
+   `ROOT` comes from the manifest and `DIGEST` is the SHA-256 of its exact
+   bytes; both must match the root and digest printed by `export`. Build the
+   receipt offline from the mirror copy, then confirm the export:
+
+   ```bash
+   python3 tools/seasonarchive.py receipt \
+     --manifest mirror.json --ordinal 0 --out receipt-0.json
+   onyx_call "$PRODUCER" ConfirmExport "$OPERATOR" \
+     -args "$EPOCH" -args "$ROOT" -args "$DIGEST"
+   ```
+
+   Wait until the height is at least `prune_after` (the sealed height plus the
+   `120`-block grace). Read the height from `/status` and `prune_after` from
+   `EpochJSON`:
+
+   ```bash
+   curl -fsS "$RPC/status" | python3 -c 'import json,sys; print(json.load(sys.stdin)["result"]["sync_info"]["latest_block_height"])'
+   gnokey query vm/qeval_json --remote "$RPC" --data "$PRODUCER.EpochJSON($EPOCH)"
+   ```
+
+   Then prune and confirm that root, count, and digest are preserved while the
+   records are empty:
+
+   ```bash
+   onyx_call "$PRODUCER" Prune "$OPERATOR" -args "$EPOCH"
+   gnokey query vm/qeval_json --remote "$RPC" --data "$PRODUCER.EpochJSON($EPOCH)"
+   gnokey query vm/qeval_json --remote "$RPC" --data "$PRODUCER.RecordsJSON($EPOCH,0,16)"
+   ```
+
+4. Verify and claim:
+
+   ```bash
+   python3 tools/seasonarchive.py verify \
+     --rpc "$RPC" --chain-id onyx-1 --producer "$PRODUCER" \
+     --receipt receipt-0.json
+   python3 tools/seasonarchive.py claim-args \
+     --chain-id onyx-1 --producer "$PRODUCER" --receipt receipt-0.json
+   ```
+
+   The output includes `destination: 2`, `winner: <PLAYER_A>`, and
+   `args_json: ["1","0","<record>","<proof>"]`. Pass `RECORD` and `PROOF`
+   quoted, including the empty proof of this single-leaf epoch, so `Claim`
+   receives four explicit arguments:
+
+   ```bash
+   RECORD="<record from args_json>"
+   PROOF="<proof from args_json>"
+   onyx_call "$QUALIFICATION" Claim "$PLAYER_KEY" \
+     -args "$EPOCH" -args 0 -args "$RECORD" -args "$PROOF"
+   ```
+
+   Check the qualified player page on GnoWeb
+   (<https://onyx.testnets.gno.land/r/$NAMESPACE/seasonqualification/v1:round/2/<player-address>>,
+   where round `2` is `EPOCH + 1`), then repeat the same call with `MODE=only`;
+   the replay must be rejected as already claimed.
+
+   To read the raw transaction evidence, convert the base64 `TX HASH` to hex
+   and query it:
+
+   ```bash
+   TX_HASH="<TX HASH from gnokey>"
+   TX_HEX="$(python3 -c 'import base64,sys; print(base64.b64decode(sys.argv[1]).hex())' "$TX_HASH")"
+   curl -G --data-urlencode "hash=0x$TX_HEX" "$RPC/tx"
+   ```
+
+This documents a manual procedure only. No Onyx transaction was signed while
+preparing it, and it is not evidence that the smoke test has run on Onyx.
+
 ## Saving a receipt and claiming
 
 A sealed round keeps its match list only until it is pruned. Save the manifest

@@ -1,10 +1,12 @@
 import base64
 import contextlib
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
 import json
 import re
 import sys
 import tempfile
+from threading import Thread
 import unittest
 import urllib.error
 from pathlib import Path
@@ -55,11 +57,17 @@ def parsed_meta(**kwargs):
 class ScriptedRpc:
     """Returns realm JSON strings without touching the network."""
 
-    def __init__(self, metas, pages=None):
+    def __init__(self, metas, pages=None, network=CHAIN):
         self.metas = list(metas)
         self.pages = pages or {}
         self.epoch_calls = 0
         self.queries = []
+        self.network_value = network
+        self.network_calls = 0
+
+    def network(self):
+        self.network_calls += 1
+        return self.network_value
 
     def query_string(self, expression):
         self.queries.append(expression)
@@ -77,9 +85,9 @@ class ScriptedRpc:
         return json.dumps(page)
 
 
-def make_archive(metas, pages=None, chain=CHAIN, producer=PRODUCER):
+def make_archive(metas, pages=None, chain=CHAIN, producer=PRODUCER, network=CHAIN):
     client = archive.Archive(archive.RpcClient("http://127.0.0.1:1"), chain, producer)
-    client.client = ScriptedRpc(metas, pages)
+    client.client = ScriptedRpc(metas, pages, network=network)
     return client
 
 
@@ -173,6 +181,72 @@ class ExportTests(unittest.TestCase):
                 {(0, 3): BATCH3["records_hex"]},
             ).export(1)
 
+    def test_export_checks_network_once_before_metadata(self):
+        client = make_archive([meta_dict()], {(0, 3): BATCH3["records_hex"]})
+        client.export(1)
+        self.assertEqual(client.client.network_calls, 1)
+        self.assertEqual(client.client.epoch_calls, 2)
+
+    def test_export_rejects_other_network_before_trusting_metadata(self):
+        client = make_archive(
+            [meta_dict()], {(0, 3): BATCH3["records_hex"]}, network="unexpected-chain"
+        )
+        with self.assertRaises(archive.InvalidData) as ctx:
+            client.export(1)
+        self.assertIn("does not match trusted chain id", str(ctx.exception))
+        self.assertEqual(client.client.epoch_calls, 0)
+        self.assertEqual(client.client.queries, [])
+
+    def test_wrong_network_does_not_create_or_overwrite_output(self):
+        with tempfile.TemporaryDirectory() as directory:
+            out = Path(directory) / "manifest.json"
+            out.write_bytes(b"keep")
+            stderr = io.StringIO()
+            with mock.patch.object(
+                archive.RpcClient, "network", return_value="unexpected-chain"
+            ), contextlib.redirect_stderr(stderr):
+                code = archive.main(
+                    [
+                        "export",
+                        "--rpc",
+                        "http://127.0.0.1:1",
+                        "--chain-id",
+                        CHAIN,
+                        "--producer",
+                        PRODUCER,
+                        "--epoch",
+                        "1",
+                        "--out",
+                        str(out),
+                    ]
+                )
+            self.assertEqual(code, archive.InvalidData.exit_code)
+            self.assertIn("does not match trusted chain id", stderr.getvalue())
+            self.assertEqual(out.read_bytes(), b"keep")
+            self.assertEqual([path.name for path in Path(directory).iterdir()], ["manifest.json"])
+
+            fresh = Path(directory) / "fresh.json"
+            with mock.patch.object(
+                archive.RpcClient, "network", return_value="unexpected-chain"
+            ), contextlib.redirect_stderr(io.StringIO()):
+                code = archive.main(
+                    [
+                        "export",
+                        "--rpc",
+                        "http://127.0.0.1:1",
+                        "--chain-id",
+                        CHAIN,
+                        "--producer",
+                        PRODUCER,
+                        "--epoch",
+                        "1",
+                        "--out",
+                        str(fresh),
+                    ]
+                )
+            self.assertEqual(code, archive.InvalidData.exit_code)
+            self.assertFalse(fresh.exists())
+
     def test_failed_export_keeps_existing_output(self):
         class FailingArchive:
             def __init__(self, *_args, **_kwargs):
@@ -217,6 +291,14 @@ class MetadataAndPageValidationTests(unittest.TestCase):
             meta_dict(status="pruned", digest="", pruned_height=16),
             meta_dict(status="odd"),
             meta_dict(epoch=2),
+            meta_dict(sealed_height=16, prune_after=16),
+            meta_dict(
+                status="pruned",
+                digest="ab" * 32,
+                sealed_height=16,
+                prune_after=16,
+                pruned_height=16,
+            ),
         ]
         for value in cases:
             with self.subTest(value=value), self.assertRaises(archive.InvalidData):
@@ -254,6 +336,34 @@ class MetadataAndPageValidationTests(unittest.TestCase):
         )
         with self.assertRaises(archive.PayloadPruned):
             client.records_page(meta, 0, 3)
+
+    def test_empty_page_beyond_count_is_valid_from_producer(self):
+        meta = parsed_meta(count=3)
+        client = make_archive(
+            [meta_dict(count=3)],
+            {(4, 16): {"status": "sealed", "offset": 4, "records": []}},
+        )
+        self.assertEqual(client.records_page(meta, 4, 16), [])
+
+    def test_nonempty_page_past_count_is_rejected(self):
+        meta = parsed_meta(count=3)
+        records = [
+            codec.encode_hex(
+                codec.encode_record(
+                    codec.Record(
+                        CHAIN, PRODUCER, 1, ordinal, f"m{ordinal}", PLAYER_A, PLAYER_B, 1
+                    )
+                )
+            )
+            for ordinal in (2, 3)
+        ]
+        client = make_archive(
+            [meta_dict(count=3)],
+            {(2, 16): {"status": "sealed", "offset": 2, "records": records}},
+        )
+        with self.assertRaises(archive.InvalidData) as ctx:
+            client.records_page(meta, 2, 16)
+        self.assertIn("exceeds epoch count", str(ctx.exception))
 
     def test_producer_path_is_pinned_before_interpolation(self):
         for value in (
@@ -313,9 +423,45 @@ class RetryTests(unittest.TestCase):
             client.query_string("gno.land/r/dev/x/v1.EpochJSON(1)")
         self.assertEqual(len(calls), 1)
 
+    def test_array_response_is_classified_invalid(self):
+        client = archive.RpcClient(
+            "http://127.0.0.1:26657", retries=0, transport=lambda _url: []
+        )
+        with self.assertRaises(archive.InvalidData) as ctx:
+            client.query_string("gno.land/r/dev/x/v1.EpochJSON(1)")
+        self.assertEqual(ctx.exception.code, "invalid")
+
+    def test_non_json_http_body_is_classified_invalid(self):
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *_args):
+                pass
+
+            def do_GET(self):
+                body = b"not json"
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            client = archive.RpcClient(
+                f"http://127.0.0.1:{server.server_port}", retries=0
+            )
+            with self.assertRaises(archive.InvalidData) as ctx:
+                client.network()
+            self.assertEqual(ctx.exception.code, "invalid")
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2)
+
     def test_verify_distinguishes_rpc_unavailable(self):
         client = make_archive([meta_dict()], {})
         client.client = mock.Mock()
+        client.client.network.return_value = CHAIN
         client.client.query_string.side_effect = archive.RpcUnavailable("down")
         receipt = archive.parse_receipt_text(
             archive.build_receipt_bytes(VECTORS["manifest"]["json"], 2).decode()
@@ -337,6 +483,29 @@ class ReceiptTests(unittest.TestCase):
         for key in ("format", "chain_id", "producer", "epoch", "ordinal", "record", "proof"):
             self.assertEqual(receipt[key], expected[key], key)
         self.assertLessEqual(len(data), codec.RECEIPT_MAX_BYTES)
+
+    def test_offline_receipt_makes_no_rpc_calls(self):
+        with tempfile.TemporaryDirectory() as directory:
+            manifest = Path(directory) / "manifest.json"
+            manifest.write_bytes(VECTORS["manifest"]["json"].encode("utf-8"))
+            out = Path(directory) / "receipt.json"
+            stdout = io.StringIO()
+            with mock.patch.object(
+                archive, "RpcClient", side_effect=AssertionError("rpc used")
+            ), contextlib.redirect_stdout(stdout):
+                code = archive.main(
+                    [
+                        "receipt",
+                        "--manifest",
+                        str(manifest),
+                        "--ordinal",
+                        "2",
+                        "--out",
+                        str(out),
+                    ]
+                )
+            self.assertEqual(code, 0)
+            self.assertTrue(out.exists())
 
     def test_receipt_ordinal_bounds(self):
         for ordinal in (-1, 3):
@@ -389,6 +558,20 @@ class VerifyTests(unittest.TestCase):
         )
         self.assertEqual(result.epoch_status, "pruned")
         self.assertEqual(result.root, BATCH3["root_hex"])
+
+    def test_verify_checks_network_once_before_metadata(self):
+        client = make_archive([meta_dict()], {})
+        self.verify(client)
+        self.assertEqual(client.client.network_calls, 1)
+        self.assertEqual(client.client.epoch_calls, 1)
+
+    def test_verify_rejects_other_network_before_metadata(self):
+        client = make_archive([meta_dict()], {}, network="unexpected-chain")
+        with self.assertRaises(archive.InvalidData) as ctx:
+            self.verify(client)
+        self.assertIn("does not match trusted chain id", str(ctx.exception))
+        self.assertEqual(client.client.epoch_calls, 0)
+        self.assertEqual(client.client.queries, [])
 
     def test_verify_rejects_other_trusted_domain(self):
         with self.assertRaises(archive.InvalidData):

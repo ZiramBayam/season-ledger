@@ -17,6 +17,7 @@ from __future__ import annotations
 import argparse
 import base64
 import hashlib
+import http.client
 import json
 import os
 import re
@@ -208,13 +209,15 @@ def parse_epoch_meta(requested_epoch: int, value: object) -> EpochMeta:
     elif status == STATUS_SEALED:
         if count < 1 or not root:
             _invalid("sealed epoch needs a count and root")
-        if prune_after < sealed_height:
-            _invalid("prune_after precedes sealed_height")
+        if prune_after <= sealed_height:
+            _invalid("prune_after must exceed sealed_height")
         if pruned_height:
             _invalid("sealed epoch must not have pruned_height")
     else:
         if count < 1 or not root or not digest:
             _invalid("pruned epoch needs count, root and digest")
+        if prune_after <= sealed_height:
+            _invalid("prune_after must exceed sealed_height")
         if pruned_height < prune_after:
             _invalid("pruned_height precedes prune_after")
 
@@ -293,7 +296,16 @@ class RpcClient:
     def _retryable(exc: BaseException) -> bool:
         if isinstance(exc, urllib.error.HTTPError):
             return exc.code >= 500 or exc.code == 429
-        return isinstance(exc, (urllib.error.URLError, TimeoutError, ConnectionError, OSError))
+        return isinstance(
+            exc,
+            (
+                urllib.error.URLError,
+                TimeoutError,
+                ConnectionError,
+                OSError,
+                http.client.HTTPException,
+            ),
+        )
 
     def _get_json(self, url: str):
         last: BaseException | None = None
@@ -306,13 +318,29 @@ class RpcClient:
                         raise RpcUnavailable(
                             f"rpc http error {exc.code}: {exc.reason}"
                         ) from exc
-                    if isinstance(exc, json.JSONDecodeError):
+                    if isinstance(exc, (json.JSONDecodeError, UnicodeDecodeError)):
                         raise InvalidData(f"invalid rpc json: {exc}") from exc
                     raise
                 last = exc
                 if attempt < self.retries:
                     self._sleep(0.05 * (attempt + 1))
         raise RpcUnavailable(f"rpc unavailable after {self.retries + 1} attempts: {last}")
+
+    def network(self) -> str:
+        """Read the node's chain ID from /status (one read, retried on transport)."""
+        body = self._get_json(self.base_url + "/status")
+        if not isinstance(body, dict):
+            _invalid("rpc status is not an object")
+        result = body.get("result", body)
+        if not isinstance(result, dict):
+            _invalid("rpc status result is not an object")
+        node_info = result.get("node_info")
+        if not isinstance(node_info, dict):
+            _invalid("rpc status has no node_info object")
+        network = node_info.get("network")
+        if not isinstance(network, str) or not network:
+            _invalid("rpc status has no network string")
+        return network
 
     def query_string(self, expression: str) -> str:
         data = "0x" + expression.encode("utf-8").hex()
@@ -372,6 +400,18 @@ class Archive:
         self.client = client
         self.chain_id = chain_id
         self.producer = producer
+        self._chain_checked = False
+
+    def ensure_chain(self) -> None:
+        """Bind the pinned RPC to the trusted chain ID exactly once."""
+        if self._chain_checked:
+            return
+        network = self.client.network()
+        if network != self.chain_id:
+            _invalid(
+                f"rpc network {network!r} does not match trusted chain id {self.chain_id!r}"
+            )
+        self._chain_checked = True
 
     def _query_json(self, expression: str):
         text = self.client.query_string(expression)
@@ -429,6 +469,7 @@ class Archive:
         return page
 
     def export(self, epoch: int) -> ExportResult:
+        self.ensure_chain()
         before = self.epoch_meta(epoch)
         if before.status == STATUS_PRUNED:
             raise PayloadPruned(f"epoch {epoch} payload is pruned")
@@ -488,6 +529,7 @@ class Archive:
         record_bytes: bytes,
         proof_bytes: bytes,
     ) -> VerifyResult:
+        self.ensure_chain()
         meta = self.epoch_meta(epoch)
         if meta.status == STATUS_PRUNED:
             pass

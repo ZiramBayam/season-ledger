@@ -212,10 +212,10 @@ the winner's receipt. Only the owner's local `gnokey` signs, and the password is
 typed at the prompt; never put a password, mnemonic, or key in a script, log, or
 this repository.
 
-`EPOCH=1` assumes a fresh producer with no earlier epochs. Keep `$OPERATOR`,
-`$PLAYER_A`, `$PLAYER_B`, and `$PLAYER_KEY` distinct: `realmpin` operates,
-`PLAYER_A` wins the appended match (`outcome=1`), and `PLAYER_KEY` is the local
-`gnokey` key name for `PLAYER_A`. Run every transaction twice: first with
+`EPOCH=1` assumes a fresh producer with no earlier epochs. Keep the `$OPERATOR`,
+`$PLAYER_A`, and `$PLAYER_B` addresses distinct: `realmpin` operates, and
+`PLAYER_A` wins the appended match (`outcome=1`). `PLAYER_KEY` is the local
+`gnokey` alias for `PLAYER_A`. Run every transaction twice: first with
 `MODE=only`, review the `INFO` gas/fee lines and `EVENTS`, raise the caps if
 needed, then set `MODE=test` to broadcast manually. Set `MODE=only` again before
 each new transaction, and keep every `TX HASH` and raw `EVENTS` output.
@@ -225,6 +225,7 @@ each new transaction, and keep every `TX HASH` and raw `EVENTS` output.
    ```bash
    RPC="https://rpc.onyx.testnets.gno.land:443"
    NAMESPACE="g1q7t8nj2uerseu8vv6l9sygr8rerm4xkwz23jve"
+   WEB_BASE="https://onyx.testnets.gno.land/r/$NAMESPACE"
    PRODUCER="gno.land/r/$NAMESPACE/seasonresults/v1"
    QUALIFICATION="gno.land/r/$NAMESPACE/seasonqualification/v1"
    OPERATOR="realmpin"
@@ -257,15 +258,15 @@ each new transaction, and keep every `TX HASH` and raw `EVENTS` output.
    ```
 
    Before sealing, check that `RecordsJSON` and the producer page on GnoWeb
-   (<https://onyx.testnets.gno.land/r/$NAMESPACE/seasonresults/v1>) show exactly
-   one record with `smoke-01`, both player addresses, and outcome `1`. Do not
-   retry an ambiguous `Append`; wait until its transaction is indexed or it
-   matches a known result.
+   show exactly one record with `smoke-01`, both player addresses, and outcome
+   `1`. Do not retry an ambiguous `Append`; wait until its transaction is
+   indexed or it matches a known result.
 
    ```bash
+   gnokey query vm/qeval_json --remote "$RPC" --data "$PRODUCER.RecordsJSON($EPOCH,0,16)"
+   printf '%s\n' "$WEB_BASE/seasonresults/v1:epoch/$EPOCH"
    onyx_call "$PRODUCER" Seal "$OPERATOR" -args "$EPOCH"
    gnokey query vm/qeval_json --remote "$RPC" --data "$PRODUCER.EpochJSON($EPOCH)"
-   gnokey query vm/qeval_json --remote "$RPC" --data "$PRODUCER.RecordsJSON($EPOCH,0,16)"
    ```
 
 3. Export, confirm, and prune:
@@ -327,15 +328,15 @@ each new transaction, and keep every `TX HASH` and raw `EVENTS` output.
 
    ```bash
    RECORD="<record from args_json>"
-   PROOF="<proof from args_json>"
+   PROOF=""
    onyx_call "$QUALIFICATION" Claim "$PLAYER_KEY" \
      -args "$EPOCH" -args 0 -args "$RECORD" -args "$PROOF"
+   printf '%s\n' "$WEB_BASE/seasonqualification/v1:round/$((EPOCH + 1))/$PLAYER_A"
    ```
 
-   Check the qualified player page on GnoWeb
-   (<https://onyx.testnets.gno.land/r/$NAMESPACE/seasonqualification/v1:round/2/<player-address>>,
-   where round `2` is `EPOCH + 1`), then repeat the same call with `MODE=only`;
-   the replay must be rejected as already claimed.
+   Check the qualified player page printed above, where round `2` is
+   `EPOCH + 1`, then repeat the same call with `MODE=only`; the replay must be
+   rejected as already claimed.
 
    To read the raw transaction evidence, convert the base64 `TX HASH` to hex
    and query it:

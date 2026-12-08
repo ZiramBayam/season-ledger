@@ -147,6 +147,63 @@ gno test ./gno/...
 gno list ./...
 ```
 
+## Deploy on Onyx
+
+This is a manual procedure for the project owner, who holds the `realmpin`
+signer key. No transaction has been signed in this stage: the packages are still
+waiting for the signing and activation process.
+
+| Item | Value |
+| --- | --- |
+| RPC | `https://rpc.onyx.testnets.gno.land:443` |
+| Chain ID | `onyx-1` |
+| Signer | `realmpin` |
+| Namespace | `g1q7t8nj2uerseu8vv6l9sygr8rerm4xkwz23jve` |
+
+Deploy in dependency order: `gno/codec` -> `gno/results` -> `gno/qualification`.
+
+From the Git root, copy each module's production files (`gnomod.toml` and its
+non-test `*.gno` files) into a temporary package directory, and read the module
+path from `gnomod.toml`. Do not change the production path.
+
+```bash
+RPC="https://rpc.onyx.testnets.gno.land:443"
+PKG="gno/codec" # then gno/results, then gno/qualification
+PKG_DIR="$(mktemp -d)"
+cp "$PKG/gnomod.toml" "$PKG_DIR/"
+find "$PKG" -maxdepth 1 -name '*.gno' ! -name '*_test.gno' -exec cp {} "$PKG_DIR/" \;
+PKG_PATH="$(sed -n 's/^module *= *"\(.*\)"/\1/p' "$PKG_DIR/gnomod.toml")"
+```
+
+Start with a dry run using these caps as the initial limit, and verify the
+`INFO` gas and fee lines plus the `EVENTS` `fee_delta` and `deposit` entries:
+
+```bash
+gnokey maketx addpkg -remote "$RPC" -chainid onyx-1 -broadcast -simulate only \
+  -pkgpath "$PKG_PATH" -pkgdir "$PKG_DIR" \
+  -gas-wanted 100000000 -gas-fee 100000ugnot -max-deposit 5000000ugnot \
+  realmpin
+```
+
+After choosing sufficient caps, the owner repeats the command with
+`-simulate test` in place of `-simulate only`. Do not retry an ambiguous result
+before checking the transaction hash or status.
+
+Before moving to the next module, wait for the exact path on
+<https://gpas.onyx.testnets.gno.land/> and check the deployed file:
+
+```bash
+gnokey query vm/qfile --remote "$RPC" --data "$PKG_PATH"
+```
+
+Package pages, still waiting for signing and activation:
+
+- <https://onyx.testnets.gno.land/r/g1q7t8nj2uerseu8vv6l9sygr8rerm4xkwz23jve/seasonresults/v1>
+- <https://onyx.testnets.gno.land/r/g1q7t8nj2uerseu8vv6l9sygr8rerm4xkwz23jve/seasonqualification/v1>
+
+No password was entered and no real deployment was executed while preparing
+this section.
+
 ## Saving a receipt and claiming
 
 A sealed round keeps its match list only until it is pruned. Save the manifest

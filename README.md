@@ -19,12 +19,10 @@ The module paths in `gno/*/gnomod.toml` use the address-based public namespace
 above. The local probe under `fixtures/local/probe/` is local-only and is not a
 production package path.
 
-No transaction was signed for Onyx in this stage. A read-only status check on
-2026-12-07 returned network `onyx-1`, protocol version `v1.0.0-rc.0`, and block
-height `1685278`. A read-only balance query for the public namespace address
-returned `100000000ugnot` with account number `6039`, sequence `0`, and no public
-key, so no transaction has been sent from it. The faucet requires hCaptcha; the
-funds were supplied by the project owner.
+All three packages are deployed and active on Onyx, and smoke round 1 is
+verified. The [Onyx measurements](#onyx-measurements) section records the
+transaction heights, gas, fees, and storage deltas; raw evidence is archived
+under `fixtures/onyx/epoch-1/`.
 
 ## Workspace
 
@@ -150,8 +148,8 @@ gno list ./...
 ## Deploy on Onyx
 
 This is a manual procedure for the project owner, who holds the `realmpin`
-signer key. No transaction has been signed in this stage: the packages are still
-waiting for the signing and activation process.
+signer key. All three packages are deployed and active on Onyx; smoke round 1 is
+verified.
 
 | Item | Value |
 | --- | --- |
@@ -196,13 +194,13 @@ Before moving to the next module, wait for the exact path on
 gnokey query vm/qfile --remote "$RPC" --data "$PKG_PATH"
 ```
 
-Package pages, still waiting for signing and activation:
+Package pages:
 
 - <https://onyx.testnets.gno.land/r/g1q7t8nj2uerseu8vv6l9sygr8rerm4xkwz23jve/seasonresults/v1>
 - <https://onyx.testnets.gno.land/r/g1q7t8nj2uerseu8vv6l9sygr8rerm4xkwz23jve/seasonqualification/v1>
 
-No password was entered and no real deployment was executed while preparing
-this section.
+The deployed package paths, heights, and transaction hashes are recorded in
+`fixtures/onyx/epoch-1/transactions.json`.
 
 ## Onyx smoke test
 
@@ -347,8 +345,66 @@ each new transaction, and keep every `TX HASH` and raw `EVENTS` output.
    curl -G --data-urlencode "hash=0x$TX_HEX" "$RPC/tx"
    ```
 
-This documents a manual procedure only. No Onyx transaction was signed while
-preparing it, and it is not evidence that the smoke test has run on Onyx.
+Smoke round 1 ran on Onyx with these steps. The measured heights, gas, fees, and
+byte deltas are recorded under [Onyx measurements](#onyx-measurements).
+
+## Onyx measurements
+
+Round 1 contains one canonical record of 182 bytes. Each snapshot follows the
+same round and record from append through prune. Producer totals sum storage
+events from the first Open, excluding package deployment and the Qualification
+realm. The event delta includes realm objects and metadata as well as payload.
+
+| Results operation | Height | Gas used | Fee (ugnot) | Byte delta | Cumulative bytes |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Open | 1711730 | 2505239 | 5000 | +1016 | 1016 |
+| Append (before seal) | 1711787 | 6606356 | 9000 | +1061 | 2077 |
+| Seal (after seal) | 1711822 | 4267472 | 7000 | +90 | 2167 |
+| ConfirmExport | 1711854 | 4664478 | 7000 | +88 | 2255 |
+| Prune (after prune) | 1711957 | 3184059 | 5000 | -1056 | 1199 |
+
+Prune returned 105600 ugnot with `refund_withheld=false`. The caller gained
+100600 ugnot after the transaction fee. Round 1 retained its root, record count
+and manifest digest while `RecordsJSON` returned an empty list.
+
+The separate Qualification claim at height 1713362 used 18565610 gas and paid a
+25000 ugnot transaction fee plus a 15100 ugnot storage deposit for 151 added
+bytes. The winner's pass is visible on [GnoWeb](https://onyx.testnets.gno.land/r/g1q7t8nj2uerseu8vv6l9sygr8rerm4xkwz23jve/seasonqualification/v1:round/2/g1dps4d2glg48g98dk34llkzp8y84yjfz5eqgmly).
+
+[On-chain transaction evidence](fixtures/onyx/epoch-1/transactions.json) includes
+the package paths, confirmed heights and hashes, gas, fees and raw events. Use
+the hash with the `/tx` RPC query shown above. The archived [manifest](fixtures/onyx/epoch-1/manifest.json)
+has SHA-256 `e2444943964b6396b76b66f568a752f7e0cab916ad2ebe77179201fa3d2ee69e`.
+
+To reproduce the producer byte totals from the raw events and check both
+receipts against Onyx, run from the project root.
+
+```bash
+python3 - <<'PY'
+import json
+from pathlib import Path
+
+evidence = json.loads(Path("fixtures/onyx/epoch-1/transactions.json").read_bytes())
+total = 0
+for tx in evidence["transactions"]:
+    if tx["package"] != evidence["producer"]:
+        continue
+    total += sum(int(event["bytes_delta"]) for event in tx["events"]
+                 if event.get("pkg_path") == evidence["producer"] and "bytes_delta" in event)
+    print(tx["message"], total)
+PY
+sha256sum fixtures/onyx/epoch-1/manifest.json
+
+rpc=https://rpc.onyx.testnets.gno.land:443
+producer=gno.land/r/g1q7t8nj2uerseu8vv6l9sygr8rerm4xkwz23jve/seasonresults/v1
+python3 tools/seasonarchive.py verify --rpc "$rpc" --chain-id onyx-1 \
+  --producer "$producer" --receipt fixtures/onyx/epoch-1/receipt-0.json
+python3 tools/seasonarchive.py verify --rpc "$rpc" --chain-id onyx-1 \
+  --producer "$producer" --receipt fixtures/onyx/epoch-1/receipt-mutated.json
+```
+
+The original receipt returns `status: valid`. The altered receipt returns
+`status: invalid` and exits with code 1.
 
 ## Saving a receipt and claiming
 
@@ -438,5 +494,6 @@ manual variables above. The qualified page has the form
 3. Confirm no listener remains on the selected RPC port and no key material
    appears in `git status`, tracked files, or the smoke output.
 4. Re-run `gno test ./gno/...` and `gno list ./...` with the pinned `GNOROOT`.
-5. Verify the only Onyx interaction is read-only status/balance queries; no
-   Onyx transaction is signed in this stage.
+5. Verify the Onyx transactions and receipts against the recorded evidence in
+   `fixtures/onyx/epoch-1/`; the measured results are under
+   [Onyx measurements](#onyx-measurements).

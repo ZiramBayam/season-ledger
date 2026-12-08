@@ -13,26 +13,20 @@ Only synthetic loopback keys are used. Passwords and mnemonics are never
 printed. No Onyx transaction is signed.
 """
 
-import base64
 import hashlib
-import json
 import os
 from pathlib import Path
-import re
-import secrets
 import shutil
-import socket
 import subprocess
 import sys
 import tempfile
 import time
-import urllib.parse
-import urllib.request
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "tools"))
 import seasonarchive as archive  # noqa: E402
 import seasoncodec as codec  # noqa: E402
+from localnode import LocalNode  # noqa: E402
 import results_local  # noqa: E402
 
 CHAIN_ID = "season-archive"
@@ -60,198 +54,26 @@ def cli(args, *, env, cwd):
 
 
 def run(work):
-    cache, gnoroot = results_local.resolve_toolchain()
-    env = dict(os.environ, GNOROOT=str(gnoroot))
-    gnokey = str(cache / "bin/gnokey")
-    namespace = results_local.source_namespace()
-
-    workspace = work / "workspace"
-    workspace.mkdir()
-    (workspace / "gnowork.toml").touch()
-    keys = work / "keys"
-    keys.mkdir()
-    password = secrets.token_urlsafe(24)
-
-    def keycmd(args, *, signed=False, check=True):
-        return subprocess.run(
-            [gnokey, *args],
-            env=env,
-            cwd=work,
-            check=check,
-            text=True,
-            input=password + "\n" if signed else "",
-            capture_output=True,
-            timeout=60,
-        )
-
-    subprocess.run(
-        [
-            gnokey,
-            "add",
-            "-home",
-            str(keys),
-            "-nobackup",
-            "-insecure-password-stdin",
-            "operator",
-        ],
-        env=env,
-        cwd=work,
-        input=(password + "\n") * 2,
-        text=True,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        check=True,
-        timeout=20,
-    )
-    listing = keycmd(["list", "-home", str(keys)]).stdout
-    operator = re.search(
-        r"g1[0-9a-z]{38}",
-        next(line for line in listing.splitlines() if re.search(r"\boperator\b", line)),
-    ).group()
-
-    balances = work / "balances"
-    balances.write_text(f"{operator}=1000000000ugnot\n")
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        port = sock.getsockname()[1]
-    remote = f"http://127.0.0.1:{port}"
-
+    node = LocalNode(work, CHAIN_ID, ("operator",))
+    operator = node.accounts["operator"]
+    env = node.env
     codec_path = f"gno.land/p/{operator}/seasoncodec/v1"
     producer = f"gno.land/r/{operator}/seasonresults/v1"
 
-    for module in ("codec", "results"):
-        package = work / module
-        package.mkdir()
-        for path in (ROOT / "gno" / module).iterdir():
-            if path.name == "gnomod.toml" or (
-                path.suffix == ".gno" and not path.name.endswith("_test.gno")
-            ):
-                text = path.read_text().replace(namespace, operator)
-                if module == "results":
-                    text = text.replace(
-                        "DefaultGraceBlocks = int64(120)",
-                        f"DefaultGraceBlocks = int64({LOCAL_GRACE})",
-                    )
-                (package / path.name).write_text(text)
+    codec_pkg = node.stage_module("codec", operator)
+    results_pkg = node.stage_module("results", operator, grace=LOCAL_GRACE)
 
-    node_log = (work / "node.log").open("w")
-    node = subprocess.Popen(
-        [
-            str(cache / "bin/gnodev"),
-            "local",
-            "-root",
-            str(gnoroot),
-            "-C",
-            str(workspace),
-            "-home",
-            str(keys),
-            "-chain-id",
-            CHAIN_ID,
-            "-node-rpc-listener",
-            f"127.0.0.1:{port}",
-            "-balance-file",
-            str(balances),
-            "-no-web",
-            "-no-watch",
-            "-empty-blocks",
-        ],
-        env=env,
-        cwd=work,
-        stdout=node_log,
-        stderr=subprocess.STDOUT,
-    )
+    with node:
+        print(f"ready: height={node.latest_height()} chain={CHAIN_ID}", flush=True)
 
-    def request(method, fields=None):
-        url = remote + "/" + method
-        if fields:
-            url += "?" + urllib.parse.urlencode(fields)
-        with urllib.request.urlopen(url, timeout=5) as response:
-            body = json.load(response)
-        return body.get("result", body)
+        node.addpkg(codec_path, codec_pkg)
+        node.addpkg(producer, results_pkg)
 
-    def latest_height():
-        return int(request("status")["sync_info"]["latest_block_height"])
-
-    def account_ready(address):
-        try:
-            result = request(
-                "abci_query", {"path": json.dumps("auth/accounts/" + address)}
-            )["response"]
-            base = result.get("ResponseBase", result)
-            if base.get("Error") or not base.get("Data"):
-                return False
-            return base64.b64decode(base["Data"]) not in (b"", b"null")
-        except (OSError, TimeoutError, KeyError, ValueError):
-            return False
-
-    def node_ready():
-        try:
-            if request("status")["node_info"]["network"] != CHAIN_ID:
-                return False
-            return latest_height() >= 1 and account_ready(operator)
-        except (OSError, TimeoutError, KeyError, ValueError):
-            return False
-
-    def tx(subcommand, args, *, success=True, simulate="test"):
-        completed = keycmd(
-            [
-                "maketx",
-                subcommand,
-                "-home",
-                str(keys),
-                "-insecure-password-stdin",
-                "-broadcast",
-                "-remote",
-                remote,
-                "-chainid",
-                CHAIN_ID,
-                "-gas-wanted",
-                "100000000",
-                "-gas-fee",
-                "1000000ugnot",
-                "-max-deposit",
-                "100000000ugnot",
-                "-simulate",
-                simulate,
-                *args,
-                "operator",
-            ],
-            signed=True,
-            check=False,
-        )
-        output = completed.stdout + completed.stderr
-        if success:
-            assert completed.returncode == 0 and "TX HASH:" in completed.stdout, (
-                subcommand,
-                args,
-                output[-1200:],
+        def call(name, *args, success=True, simulate="test"):
+            return node.call(
+                producer, name, *args, role="operator", success=success, simulate=simulate
             )
-        else:
-            assert completed.returncode != 0, (subcommand, args, output[-1200:])
-        return output
 
-    def call(name, *args, success=True, simulate="test"):
-        fields = ["-pkgpath", producer, "-func", name]
-        for value in args:
-            fields += ["-args", str(value)]
-        return tx("call", fields, success=success, simulate=simulate)
-
-    client = archive.Archive(
-        archive.RpcClient(remote, retries=4, timeout=5), CHAIN_ID, producer
-    )
-
-    try:
-        for _ in range(120):
-            assert node.poll() is None, "gnodev stopped before ready"
-            if node_ready():
-                break
-            time.sleep(0.5)
-        else:
-            raise TimeoutError("local RPC did not become ready")
-        print(f"ready: height={latest_height()} chain={CHAIN_ID}", flush=True)
-
-        tx("addpkg", ["-pkgpath", codec_path, "-pkgdir", str(work / "codec")])
-        tx("addpkg", ["-pkgpath", producer, "-pkgdir", str(work / "results")])
         call("Open")
         for index in range(32):
             call(
@@ -264,6 +86,10 @@ def run(work):
             )
         call("Seal", 1)
 
+        client = archive.Archive(
+            archive.RpcClient(node.remote, retries=4, timeout=5), CHAIN_ID, producer
+        )
+
         sealed = client.epoch_meta(1)
         assert sealed.status == "sealed" and sealed.count == 32, sealed
 
@@ -272,7 +98,7 @@ def run(work):
             [
                 "export",
                 "--rpc",
-                remote,
+                node.remote,
                 "--chain-id",
                 CHAIN_ID,
                 "--producer",
@@ -359,7 +185,7 @@ def run(work):
                 "--receipt",
                 str(receipt_path),
                 "--rpc",
-                remote,
+                node.remote,
                 "--chain-id",
                 CHAIN_ID,
                 "--producer",
@@ -377,7 +203,7 @@ def run(work):
         print("confirm: exported digest accepted by producer", flush=True)
 
         deadline = time.time() + 90
-        while latest_height() < before.prune_after:
+        while node.latest_height() < before.prune_after:
             assert time.time() < deadline, "prune height not reached"
             time.sleep(0.5)
         prune_output = call("Prune", 1)
@@ -401,7 +227,7 @@ def run(work):
                 "--receipt",
                 str(receipt_path),
                 "--rpc",
-                remote,
+                node.remote,
                 "--chain-id",
                 CHAIN_ID,
                 "--producer",
@@ -414,14 +240,6 @@ def run(work):
         assert "epoch_status: pruned" in verify_after.stdout
         print("verify: receipt valid against pruned metadata", flush=True)
         print("archive runner: PASS", flush=True)
-    finally:
-        node.terminate()
-        try:
-            node.wait(timeout=8)
-        except subprocess.TimeoutExpired:
-            node.kill()
-            node.wait()
-        node_log.close()
 
 
 def main():

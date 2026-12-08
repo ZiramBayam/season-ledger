@@ -532,6 +532,116 @@ class ReceiptTests(unittest.TestCase):
             self.assertEqual([path.name for path in Path(directory).iterdir()], ["out.json"])
 
 
+class ClaimArgsTests(unittest.TestCase):
+    def run_cli(self, receipt_text, chain=CHAIN, producer=PRODUCER):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "receipt.json"
+            path.write_text(receipt_text)
+            stdout, stderr = io.StringIO(), io.StringIO()
+            with mock.patch.object(
+                archive, "RpcClient", side_effect=AssertionError("rpc used")
+            ), contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                code = archive.main(
+                    [
+                        "claim-args",
+                        "--receipt",
+                        str(path),
+                        "--chain-id",
+                        chain,
+                        "--producer",
+                        producer,
+                    ]
+                )
+        return code, stdout.getvalue(), stderr.getvalue()
+
+    def test_emits_claim_args_for_golden_winner(self):
+        receipt = archive.build_receipt_bytes(VECTORS["manifest"]["json"], 0).decode()
+        code, stdout, stderr = self.run_cli(receipt)
+        self.assertEqual(code, 0, stderr)
+        parsed = json.loads(stdout.split("args_json: ", 1)[1])
+        expected = json.loads(receipt)
+        self.assertEqual(
+            parsed,
+            [
+                expected["epoch"],
+                str(expected["ordinal"]),
+                expected["record"],
+                expected["proof"],
+            ],
+        )
+        self.assertIn("func: Claim", stdout)
+        self.assertIn("destination: 2", stdout)
+        self.assertIn(f"winner: {PLAYER_A}", stdout)
+
+    def test_rejects_trusted_domain_mismatch(self):
+        receipt = archive.build_receipt_bytes(VECTORS["manifest"]["json"], 0).decode()
+        for chain, producer in (
+            ("other-chain", PRODUCER),
+            (CHAIN, "gno.land/r/dev/other/v1"),
+        ):
+            with self.subTest(chain=chain, producer=producer):
+                code, _stdout, stderr = self.run_cli(receipt, chain, producer)
+                self.assertEqual(code, archive.InvalidData.exit_code)
+                self.assertIn("trusted configuration", stderr)
+
+    def test_rejects_draw_receipt(self):
+        receipt = archive.build_receipt_bytes(VECTORS["manifest"]["json"], 2).decode()
+        code, _stdout, stderr = self.run_cli(receipt)
+        self.assertEqual(code, archive.InvalidData.exit_code)
+        self.assertIn("draw", stderr)
+
+    def test_rejects_source_epoch_overflow(self):
+        record = codec.Record(
+            CHAIN, PRODUCER, codec.MAX_EPOCH, 0, "m1", PLAYER_A, PLAYER_B, 1
+        )
+        receipt = (
+            json.dumps(
+                {
+                    "format": codec.RECEIPT_FORMAT,
+                    "chain_id": CHAIN,
+                    "producer": PRODUCER,
+                    "epoch": str(codec.MAX_EPOCH),
+                    "ordinal": 0,
+                    "record": codec.encode_record(record).hex(),
+                    "proof": "",
+                },
+                separators=(",", ":"),
+                sort_keys=True,
+            )
+            + "\n"
+        )
+        code, _stdout, stderr = self.run_cli(receipt)
+        self.assertEqual(code, archive.InvalidData.exit_code)
+        self.assertIn("cannot advance", stderr)
+
+    def test_rejects_malformed_receipt(self):
+        code, stdout, stderr = self.run_cli("{not json")
+        self.assertEqual(code, archive.InvalidData.exit_code)
+        self.assertEqual(stdout, "")
+        self.assertIn("receipt", stderr.lower())
+
+    def test_rejects_oversized_receipt_before_parse(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "receipt.json"
+            path.write_bytes(b"{" + b" " * codec.RECEIPT_MAX_BYTES + b"}")
+            with mock.patch.object(
+                archive, "RpcClient", side_effect=AssertionError("rpc used")
+            ), contextlib.redirect_stderr(io.StringIO()) as stderr:
+                code = archive.main(
+                    [
+                        "claim-args",
+                        "--receipt",
+                        str(path),
+                        "--chain-id",
+                        CHAIN,
+                        "--producer",
+                        PRODUCER,
+                    ]
+                )
+            self.assertEqual(code, archive.InvalidData.exit_code)
+            self.assertIn("exceeds", stderr.getvalue())
+
+
 class VerifyTests(unittest.TestCase):
     def setUp(self):
         self.receipt = archive.parse_receipt_text(

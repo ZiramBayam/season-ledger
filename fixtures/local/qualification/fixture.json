@@ -1,0 +1,10 @@
+{
+  "format": "seasonledger-local-qualification-v1",
+  "epoch": 1,
+  "matches": [
+    {"match_id": "m1", "outcome": 1},
+    {"match_id": "m2", "outcome": 2},
+    {"match_id": "m3", "outcome": 3},
+    {"match_id": "m4", "outcome": 1}
+  ]
+}

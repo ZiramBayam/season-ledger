@@ -1,2 +1,3 @@
-// Package seasonqualification is reserved for the Season Ledger v1 qualification realm.
+// Package seasonqualification verifies winning results from the pinned
+// results producer and records qualification passes for the next round.
 package seasonqualification

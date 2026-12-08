@@ -13,26 +13,24 @@ Environment:
                   (default: ${XDG_CACHE_HOME:-$HOME/.cache}/seasonledger/gno-v1.8.1-rc.1)
 """
 
-import base64
-import json
-import os
 from pathlib import Path
 import re
-import secrets
-import socket
-import subprocess
 import sys
 import tempfile
 import time
-import urllib.parse
-import urllib.request
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "tools"))
 import seasoncodec as codec  # noqa: E402
+from localnode import (  # noqa: E402
+    COMMIT,
+    VERSION,
+    LocalNode,
+    redact,
+    resolve_toolchain,
+    source_namespace,
+)
 
-VERSION = "v1.8.1-rc.1"
-COMMIT = "296f29ac3a70e2110bdc84c0975aa43625b31132"
 LOCAL_GRACE = 6
 CHAIN_ID = "season-results"
 PLAYER_A = "g1jg8mtutu9khhfwc4nxmuhcpftf0pajdhfvsqf5"
@@ -40,198 +38,39 @@ PLAYER_B = "g1us8428u2a5satrlxzagqqa5m6vmuze025anjlj"
 DIGEST = "89" * 32
 
 
-def resolve_toolchain():
-    default = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "seasonledger"
-    cache = Path(os.environ.get("GNO_CACHE_ROOT", default / f"gno-{VERSION}"))
-    gnoroot = cache / f"gno-{COMMIT}"
-    for name in ("gno", "gnokey", "gnodev"):
-        binary = cache / "bin" / name
-        if not os.access(binary, os.X_OK):
-            raise SystemExit(f"missing pinned {name} at {binary}; run tools/install_gno.sh")
-    if not (gnoroot / "gnovm/stdlibs/errors/errors.gno").is_file():
-        raise SystemExit(f"missing pinned GNOROOT at {gnoroot}; run tools/install_gno.sh")
-    return cache, gnoroot
-
-
-def source_namespace():
-    text = (ROOT / "gno/results/gnomod.toml").read_text()
-    module = re.search(r'^module = "([^"]+)"', text, re.MULTILINE).group(1)
-    return module.split("/")[2]
-
-
-def redact(text):
-    text = re.sub(r'("mnemonic"\s*:\s*")[^"]*"', r'\1<redacted>"', text)
-    return re.sub(r'(mnemonic=")[^"]*"', r'\1<redacted>"', text)
-
-
 def run(work):
-    cache, gnoroot = resolve_toolchain()
-    env = dict(os.environ, GNOROOT=str(gnoroot))
-    cli = str(cache / "bin/gnokey")
-    namespace = source_namespace()
+    node = LocalNode(work, CHAIN_ID, ("operator", "outside"))
+    operator = node.accounts["operator"]
+    codec_path = f"gno.land/p/{operator}/seasoncodec/v1"
+    producer = f"gno.land/r/{operator}/seasonresults/v1"
+    proxy = f"gno.land/r/{operator}/seasonproxy/v1"
 
-    workspace = work / "workspace"
-    workspace.mkdir()
-    (workspace / "gnowork.toml").touch()
-    keys = work / "keys"
-    keys.mkdir()
-    password = secrets.token_urlsafe(24)  # disposable loopback keyring only
-
-    def keycmd(args, *, signed=False, check=True):
-        return subprocess.run(
-            [cli, *args], env=env, cwd=work, check=check, text=True,
-            input=password + "\n" if signed else "", capture_output=True, timeout=60,
-        )
-
-    for role in ("operator", "outside"):
-        subprocess.run(
-            [cli, "add", "-home", str(keys), "-nobackup", "-insecure-password-stdin", role],
-            env=env, cwd=work, input=(password + "\n") * 2, text=True,
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True, timeout=20,
-        )
-    listing = keycmd(["list", "-home", str(keys)]).stdout
-    accounts = {
-        role: re.search(
-            r"g1[0-9a-z]{38}",
-            next(line for line in listing.splitlines() if re.search(r"\b" + role + r"\b", line)),
-        ).group()
-        for role in ("operator", "outside")
-    }
-    assert accounts["operator"] != accounts["outside"]
-
-    balances = work / "balances"
-    balances.write_text("".join(f"{a}=1000000000ugnot\n" for a in accounts.values()))
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        port = sock.getsockname()[1]
-    remote = f"http://127.0.0.1:{port}"
-
-    codec_path = f"gno.land/p/{accounts['operator']}/seasoncodec/v1"
-    producer = f"gno.land/r/{accounts['operator']}/seasonresults/v1"
-    proxy = f"gno.land/r/{accounts['operator']}/seasonproxy/v1"
-
-    for module in ("codec", "results"):
-        pkg = work / module
-        pkg.mkdir()
-        for path in (ROOT / "gno" / module).iterdir():
-            if path.name == "gnomod.toml" or (
-                path.suffix == ".gno" and not path.name.endswith("_test.gno")
-            ):
-                text = path.read_text().replace(namespace, accounts["operator"])
-                if module == "results":
-                    text = text.replace(
-                        "DefaultGraceBlocks = int64(120)",
-                        f"DefaultGraceBlocks = int64({LOCAL_GRACE})",
-                    )
-                (pkg / path.name).write_text(text)
-
-    proxy_dir = work / "proxy"
-    proxy_dir.mkdir()
-    for path in (ROOT / "fixtures/local/proxy").iterdir():
-        text = path.read_text().replace(namespace, accounts["operator"])
-        text = text.replace("gno.land/r/dev/", f"gno.land/r/{accounts['operator']}/")
-        (proxy_dir / path.name).write_text(text)
-
-    node_log = (work / "node.log").open("w")
-    node = subprocess.Popen(
-        [
-            str(cache / "bin/gnodev"), "local", "-root", str(gnoroot),
-            "-C", str(workspace), "-home", str(keys), "-chain-id", CHAIN_ID,
-            "-node-rpc-listener", f"127.0.0.1:{port}", "-balance-file", str(balances),
-            "-no-web", "-no-watch", "-empty-blocks",
-        ],
-        env=env, cwd=work, stdout=node_log, stderr=subprocess.STDOUT,
+    codec_pkg = node.stage_module("codec", operator)
+    results_pkg = node.stage_module("results", operator, grace=LOCAL_GRACE)
+    proxy_pkg = node.stage_tree(
+        ROOT / "fixtures/local/proxy",
+        "proxy",
+        {
+            node.namespace: operator,
+            "gno.land/r/dev/": f"gno.land/r/{operator}/",
+        },
     )
 
-    def request(method, fields=None):
-        url = remote + "/" + method
-        if fields:
-            url += "?" + urllib.parse.urlencode(fields)
-        with urllib.request.urlopen(url, timeout=5) as response:
-            body = json.load(response)
-        return body.get("result", body)
+    with node:
+        print(f"ready: committed height={node.latest_height()}; auth accounts available", flush=True)
 
-    def read(expression):
-        result = request(
-            "abci_query",
-            {"path": json.dumps("vm/qeval_json"),
-             "data": "0x" + f"{producer}.{expression}".encode().hex()},
-        )["response"]
-        base = result.get("ResponseBase", result)
-        assert not base.get("Error"), base.get("Error")
-        value, = json.loads(base64.b64decode(base["Data"]))["results"]
-        assert value["V"]["@type"] == "/gno.StringValue", value
-        return json.loads(value["V"]["value"])
+        node.addpkg(codec_path, codec_pkg)
+        node.addpkg(producer, results_pkg)
+        node.addpkg(proxy, proxy_pkg)
 
-    def tx(subcommand, args, role="operator", success=True, simulate="test"):
-        out = keycmd(
-            [
-                "maketx", subcommand, "-home", str(keys), "-insecure-password-stdin",
-                "-broadcast", "-remote", remote, "-chainid", CHAIN_ID,
-                "-gas-wanted", "100000000", "-gas-fee", "1000000ugnot",
-                "-max-deposit", "100000000ugnot", "-simulate", simulate, *args, role,
-            ],
-            signed=True, check=False,
-        )
-        output = out.stdout + out.stderr
-        if success:
-            assert out.returncode == 0 and "TX HASH:" in out.stdout, (
-                subcommand, args, output[-1200:],
+        def read(expression):
+            return node.read_json(f"{producer}.{expression}")
+
+        def call(name, *args, role="operator", success=True, send=None, simulate="test", path=None):
+            return node.call(
+                path or producer, name, *args, role=role, success=success,
+                send=send, simulate=simulate,
             )
-        else:
-            assert out.returncode != 0, (subcommand, args, output[-1200:])
-        return output
-
-    def call(name, *args, role="operator", success=True, send=None, simulate="test", path=None):
-        fields = ["-pkgpath", path or producer, "-func", name]
-        if send:
-            fields += ["-send", send]
-        for value in args:
-            fields += ["-args", str(value)]
-        return tx("call", fields, role=role, success=success, simulate=simulate)
-
-    def account_ready(address):
-        try:
-            result = request(
-                "abci_query",
-                {"path": json.dumps("auth/accounts/" + address)},
-            )["response"]
-            base = result.get("ResponseBase", result)
-            if base.get("Error") or not base.get("Data"):
-                return False
-            return base64.b64decode(base["Data"]) not in (b"", b"null")
-        except (OSError, TimeoutError, KeyError, ValueError):
-            return False
-
-    def node_ready():
-        try:
-            status = request("status")
-            if status["node_info"]["network"] != CHAIN_ID:
-                return False
-            height = int(status["sync_info"]["latest_block_height"])
-            if height < 1:
-                return False
-            return all(account_ready(accounts[role]) for role in ("operator", "outside"))
-        except (OSError, TimeoutError, KeyError, ValueError):
-            return False
-
-    try:
-        height = 0
-        for _ in range(120):
-            assert node.poll() is None, "gnodev stopped before ready"
-            if node_ready():
-                height = int(request("status")["sync_info"]["latest_block_height"])
-                break
-            time.sleep(0.5)
-        else:
-            raise TimeoutError(
-                "local RPC did not reach a committed height with initialized accounts"
-            )
-        print(f"ready: committed height={height}; auth accounts available", flush=True)
-
-        tx("addpkg", ["-pkgpath", codec_path, "-pkgdir", str(work / "codec")])
-        tx("addpkg", ["-pkgpath", producer, "-pkgdir", str(work / "results")])
-        tx("addpkg", ["-pkgpath", proxy, "-pkgdir", str(proxy_dir)])
 
         assert read("EpochJSON(99)") is None
         call("Open", role="outside", success=False)
@@ -270,7 +109,7 @@ def run(work):
         target = int(before["prune_after"])
         assert target - int(before["sealed_height"]) == LOCAL_GRACE
         deadline = time.time() + 90
-        while int(request("status")["sync_info"]["latest_block_height"]) < target:
+        while node.latest_height() < target:
             assert time.time() < deadline, "prune height not reached"
             time.sleep(0.5)
         prune_output = call("Prune", 1)
@@ -292,14 +131,6 @@ def run(work):
         call("Prune", 1, success=False)
         print("prune: root, count, and digest preserved; payload released", flush=True)
         print("results runner: PASS", flush=True)
-    finally:
-        node.terminate()
-        try:
-            node.wait(timeout=8)
-        except subprocess.TimeoutExpired:
-            node.kill()
-            node.wait()
-        node_log.close()
 
 
 def main():

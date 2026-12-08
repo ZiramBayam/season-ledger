@@ -7,6 +7,7 @@ Subcommands:
            independently, and atomically write the canonical manifest file.
   receipt  build an offline receipt from a saved manifest copy (no RPC).
   verify   check a receipt against trusted producer metadata through RPC.
+  claim-args  emit the Claim ABI arguments from a receipt without any RPC.
 
 Only read-only RPC calls are made. The trusted chain ID and producer package
 path are always supplied explicitly; they are never discovered from the node.
@@ -586,6 +587,31 @@ def build_receipt_bytes(manifest_text: str, ordinal: int) -> bytes:
     return payload
 
 
+def build_claim_args(receipt: dict) -> dict:
+    """Return the Claim ABI values for a receipt that a winner may submit."""
+    if receipt["epoch"] >= codec.MAX_EPOCH:
+        _invalid("source epoch cannot advance")
+    record = receipt["_record"]
+    if record.outcome == codec.OUTCOME_PLAYER_A_WIN:
+        winner = record.player_a
+    elif record.outcome == codec.OUTCOME_PLAYER_B_WIN:
+        winner = record.player_b
+    else:
+        _invalid("draw receipt cannot be claimed")
+    return {
+        "source_epoch": receipt["epoch"],
+        "destination": receipt["epoch"] + 1,
+        "ordinal": receipt["ordinal"],
+        "winner": winner,
+        "args": [
+            str(receipt["epoch"]),
+            str(receipt["ordinal"]),
+            receipt["record"],
+            receipt["proof"],
+        ],
+    }
+
+
 def _rpc_from_args(args) -> RpcClient:
     return RpcClient(args.rpc, retries=args.retries, timeout=args.timeout)
 
@@ -615,6 +641,11 @@ def build_parser() -> argparse.ArgumentParser:
     verify = subparsers.add_parser("verify", help="verify a receipt against trusted metadata")
     _add_rpc_options(verify)
     verify.add_argument("--receipt", required=True)
+
+    claim = subparsers.add_parser("claim-args", help="emit Claim ABI arguments from a receipt")
+    claim.add_argument("--receipt", required=True)
+    claim.add_argument("--chain-id", required=True)
+    claim.add_argument("--producer", required=True)
     return parser
 
 
@@ -643,6 +674,21 @@ def main(argv: list[str] | None = None) -> int:
             print(f"ordinal: {receipt['ordinal']}")
             print(f"proof_bytes: {len(receipt['_proof_bytes'])}")
             print(f"receipt: {args.out}")
+            return 0
+
+        if args.command == "claim-args":
+            text = read_limited(args.receipt, RECEIPT_MAX_BYTES, "receipt")
+            receipt = parse_receipt_text(text)
+            if receipt["chain_id"] != args.chain_id or receipt["producer"] != args.producer:
+                _invalid("receipt domain does not match trusted configuration")
+            result = build_claim_args(receipt)
+            print("status: ok")
+            print("func: Claim")
+            print(f"source_epoch: {result['source_epoch']}")
+            print(f"destination: {result['destination']}")
+            print(f"ordinal: {result['ordinal']}")
+            print(f"winner: {result['winner']}")
+            print("args_json: " + json.dumps(result["args"], separators=(",", ":")))
             return 0
 
         text = read_limited(args.receipt, RECEIPT_MAX_BYTES, "receipt")

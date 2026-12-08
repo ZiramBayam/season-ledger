@@ -38,6 +38,12 @@ func realmBase() string {
 	return strings.TrimPrefix(unsafe.CurrentRealm().PkgPath(), runtime.ChainDomain())
 }
 
+// qualificationBase is the qualification realm in this deployment's namespace.
+// Both realms use fixed package names under the same namespace.
+func qualificationBase() string {
+	return strings.TrimSuffix(realmBase(), "/seasonresults/v1") + "/seasonqualification/v1"
+}
+
 func epochLink(epoch int64) string {
 	return realmBase() + ":epoch/" + strconv.FormatInt(epoch, 10)
 }
@@ -100,7 +106,7 @@ func renderHome() string {
 	b.WriteString("3. Check it with `seasonarchive.py verify`, then print the `Claim` arguments with `seasonarchive.py claim-args`.\n")
 	b.WriteString("4. Send `Claim` to the qualification realm with gnokey.\n\n")
 	b.WriteString("See [saving a receipt and claiming](" + receiptDocsURL + ") for the tested commands.\n\n")
-	b.WriteString("[Source of this realm](" + realmBase() + "$source) · [Help](" + realmBase() + "$help)\n")
+	b.WriteString("[Qualification realm](" + qualificationBase() + ") · [Source of this realm](" + realmBase() + "$source) · [Help](" + realmBase() + "$help)\n")
 	return b.String()
 }
 
@@ -122,12 +128,13 @@ func renderEpoch(epoch int64) string {
 
 	switch meta.status {
 	case StatusOpen:
-		b.WriteString("This round is open. More results may be added.\n\n")
+		b.WriteString("This round is open. More results may be added. See [saving a receipt and claiming](" + receiptDocsURL + ") before the round is sealed.\n\n")
 	case StatusSealed:
 		b.WriteString("> **Save a receipt before this round is pruned.** Pruning removes the match list; the root, count, and digest stay on chain.\n>\n")
 		b.WriteString("> Export with `seasonarchive.py export`, build a receipt with `seasonarchive.py receipt`, and prepare a claim with `seasonarchive.py claim-args`. See [saving a receipt and claiming](" + receiptDocsURL + ").\n\n")
 	case StatusPruned:
 		b.WriteString("This round is pruned. The match list is no longer stored on chain; keep your offline manifest or receipt to verify a result.\n\n")
+		b.WriteString("See [saving a receipt and claiming](" + receiptDocsURL + ") to verify the receipt and prepare the claim.\n\n")
 	}
 
 	if meta.status != StatusPruned {
@@ -171,7 +178,7 @@ func renderEpoch(epoch int64) string {
 	if meta.manifestDigestHex != "" {
 		b.WriteString("**Manifest digest**\n\n```\n" + meta.manifestDigestHex + "\n```\n\n")
 	}
-	b.WriteString("[Source of this realm](" + realmBase() + "$source)\n")
+	b.WriteString("[Qualification realm](" + qualificationBase() + ") · [Source of this realm](" + realmBase() + "$source)\n")
 	return b.String()
 }
 
@@ -203,7 +210,8 @@ func plural(n int, word string) string {
 // canonicalPositiveInt64 accepts only the canonical decimal form of an
 // int64 greater than zero: no sign, no leading zero, no surrounding text.
 func canonicalPositiveInt64(value string) (int64, bool) {
-	if value == "" {
+	// int64 has at most 19 decimal digits.
+	if value == "" || len(value) > 19 {
 		return 0, false
 	}
 	for i := 0; i < len(value); i++ {

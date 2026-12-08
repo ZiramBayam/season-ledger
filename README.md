@@ -154,12 +154,24 @@ and a receipt before that happens. These commands are exercised by
 `tools/qualification_local.py` and `tools/tests/test_archive.py` against a local
 `gnodev`.
 
+For the manual commands, set these values for the target deployment first:
+
+```bash
+RPC="http://127.0.0.1:26657"
+CHAIN_ID="dev"
+PRODUCER="gno.land/r/<namespace>/seasonresults/v1"
+QUALIFICATION="gno.land/r/<namespace>/seasonqualification/v1"
+PLAYER_KEY="<player-key>"
+RECORD="<record-hex>"
+PROOF="<proof-hex>" # empty for a single-leaf proof; always pass it quoted
+```
+
 1. Export the sealed round and keep the manifest offline:
 
    ```bash
    python3 tools/seasonarchive.py export \
-     --rpc http://127.0.0.1:26657 --chain-id dev \
-     --producer gno.land/r/<namespace>/seasonresults/v1 \
+     --rpc "$RPC" --chain-id "$CHAIN_ID" \
+     --producer "$PRODUCER" \
      --epoch 1 --out manifest.json
    ```
 
@@ -174,16 +186,16 @@ and a receipt before that happens. These commands are exercised by
 
    ```bash
    python3 tools/seasonarchive.py verify \
-     --receipt receipt-0.json --rpc http://127.0.0.1:26657 \
-     --chain-id dev --producer gno.land/r/<namespace>/seasonresults/v1
+     --receipt receipt-0.json --rpc "$RPC" \
+     --chain-id "$CHAIN_ID" --producer "$PRODUCER"
    ```
 
 4. Print the `Claim` arguments. This runs offline and checks the receipt domain:
 
    ```bash
    python3 tools/seasonarchive.py claim-args \
-     --receipt receipt-0.json --chain-id dev \
-     --producer gno.land/r/<namespace>/seasonresults/v1
+     --receipt receipt-0.json --chain-id "$CHAIN_ID" \
+     --producer "$PRODUCER"
    ```
 
    The output includes `destination: 2`, `winner: g1...`, and
@@ -193,12 +205,12 @@ and a receipt before that happens. These commands are exercised by
 
    ```bash
    gnokey maketx call \
-     -pkgpath gno.land/r/<namespace>/seasonqualification/v1 \
+     -pkgpath "$QUALIFICATION" \
      -func Claim \
-     -args 1 -args 0 -args <record> -args <proof> \
+     -args 1 -args 0 -args "$RECORD" -args "$PROOF" \
      -gas-wanted 100000000 -gas-fee 1000000ugnot -max-deposit 100000000ugnot \
-     -chainid dev -remote http://127.0.0.1:26657 -broadcast \
-     <key-name>
+     -chainid "$CHAIN_ID" -remote "$RPC" -broadcast \
+     "$PLAYER_KEY"
    ```
 
 To inspect the pages on a phone-sized viewport, run the qualification fixture
@@ -210,7 +222,8 @@ python3 tools/qualification_local.py --web-port 8080
 
 After its checks it prints the tested URLs for an open round, a pruned epoch,
 and a qualified player, then keeps `gnodev` and GnoWeb running until Ctrl+C.
-The qualified page has the form
+This preview populates and claims its own fixture, so it does not need the
+manual variables above. The qualified page has the form
 `http://127.0.0.1:8080/r/<namespace>/seasonqualification/v1:round/2/<player-address>`.
 
 ## Independent audit

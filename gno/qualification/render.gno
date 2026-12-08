@@ -10,6 +10,8 @@ import (
 const (
 	readmeURL      = "https://github.com/ZiramBayam/season-ledger/blob/main/README.md"
 	receiptDocsURL = readmeURL + "#saving-a-receipt-and-claiming"
+	// maxRoundPathBytes bounds "round/<int64>/<g1address>" (6+19+1+40).
+	maxRoundPathBytes = 66
 )
 
 // Render is a read-only GnoWeb view of one qualification pass. It only prints
@@ -17,6 +19,9 @@ const (
 func Render(path string) string {
 	if path == "" {
 		return renderHome()
+	}
+	if len(path) > maxRoundPathBytes {
+		return renderInvalid()
 	}
 	if strings.HasPrefix(path, "round/") {
 		rest := strings.TrimPrefix(path, "round/")
@@ -130,7 +135,8 @@ func canonicalAddress(value string) (address, bool) {
 // canonicalPositiveInt64 accepts only the canonical decimal form of an
 // int64 greater than zero: no sign, no leading zero, no surrounding text.
 func canonicalPositiveInt64(value string) (int64, bool) {
-	if value == "" {
+	// int64 has at most 19 decimal digits.
+	if value == "" || len(value) > 19 {
 		return 0, false
 	}
 	for i := 0; i < len(value); i++ {

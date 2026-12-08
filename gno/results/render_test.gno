@@ -18,6 +18,7 @@ func TestRenderEmpty(t *testing.T) {
 		"No round has been opened yet.",
 		"## Receipts and claims",
 		receiptDocsURL,
+		"[Qualification realm](" + qualificationBase() + ")",
 		realmBase() + "$source",
 	} {
 		if !strings.Contains(out, want) {
@@ -42,6 +43,7 @@ func TestRenderOpenEpoch(cur realm, t *testing.T) {
 		"**Round 1 · open** · 2 results",
 		"[Open round 1 details](" + base + ":epoch/1)",
 		"- [Round 1 · open](" + base + ":epoch/1) · 2 results",
+		"[Qualification realm](" + qualificationBase() + ")",
 	} {
 		if !strings.Contains(home, want) {
 			t.Fatalf("open home missing %q:\n%s", want, home)
@@ -57,6 +59,7 @@ func TestRenderOpenEpoch(cur realm, t *testing.T) {
 		"Player A wins",
 		"draw",
 		"`" + string(testOperator) + "`",
+		receiptDocsURL,
 	} {
 		if !strings.Contains(detail, want) {
 			t.Fatalf("open detail missing %q:\n%s", want, detail)
@@ -104,6 +107,8 @@ func TestRenderSealedAndPruned(cur realm, t *testing.T) {
 		"**Status: pruned** · 3 results",
 		"This round is pruned.",
 		"no longer stored on chain",
+		receiptDocsURL,
+		"[Qualification realm](" + qualificationBase() + ")",
 		root,
 		digestA,
 		"Pruned at height: `105`",
@@ -141,6 +146,7 @@ func TestRenderRejectsInvalidEpochPaths(t *testing.T) {
 		"epoch/",
 		"epoch/ 1",
 		"epoch/9223372036854775808",
+		"epoch/12345678901234567890",
 		"other",
 	}
 	for _, path := range paths {
@@ -148,8 +154,8 @@ func TestRenderRejectsInvalidEpochPaths(t *testing.T) {
 		if !strings.Contains(out, "That epoch path is not valid.") {
 			t.Fatalf("path %q was not rejected:\n%s", path, out)
 		}
-		if strings.Contains(out, "9223372036854775808") || strings.Contains(out, "+1") ||
-			strings.Contains(out, "1x") || strings.Contains(out, "other") {
+		if strings.Contains(out, "9223372036854775808") || strings.Contains(out, "12345678901234567890") ||
+			strings.Contains(out, "+1") || strings.Contains(out, "1x") || strings.Contains(out, "other") {
 			t.Fatalf("path %q was reflected:\n%s", path, out)
 		}
 	}
@@ -158,6 +164,14 @@ func TestRenderRejectsInvalidEpochPaths(t *testing.T) {
 	out := Render("epoch/" + marker)
 	if strings.Contains(out, marker) {
 		t.Fatalf("free input was reflected:\n%s", out)
+	}
+}
+
+func TestRenderAcceptsMaxInt64Epoch(t *testing.T) {
+	setupRender()
+	out := Render("epoch/9223372036854775807")
+	if !strings.Contains(out, "Round not found.") {
+		t.Fatalf("19-digit epoch was rejected:\n%s", out)
 	}
 }
 

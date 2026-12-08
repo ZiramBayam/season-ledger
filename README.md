@@ -199,8 +199,11 @@ Package pages:
 - <https://onyx.testnets.gno.land/r/g1q7t8nj2uerseu8vv6l9sygr8rerm4xkwz23jve/seasonresults/v1>
 - <https://onyx.testnets.gno.land/r/g1q7t8nj2uerseu8vv6l9sygr8rerm4xkwz23jve/seasonqualification/v1>
 
-The deployed package paths, heights, and transaction hashes are recorded in
-`fixtures/onyx/epoch-1/transactions.json`.
+| Package | Height | Gas used | Fee | Transaction |
+| --- | ---: | ---: | ---: | --- |
+| Codec | 1711483 | 16905222 | 18000ugnot | [`a2dc323b`](https://rpc.onyx.testnets.gno.land/tx?hash=0xa2dc323baaf1c8734a4fb8b925c2525454b4b7e0e1ab452c4663cdd0eba00306) |
+| Results | 1711521 | 25201870 | 27000ugnot | [`933f436a`](https://rpc.onyx.testnets.gno.land/tx?hash=0x933f436ac6f81062a2c88521ed4005214e9877bb9e534076621ae500a35f93b5) |
+| Qualification | 1711682 | 13127913 | 14000ugnot | [`3f184f91`](https://rpc.onyx.testnets.gno.land/tx?hash=0x3f184f919c2c59f174f22ac050caa1412518775bb50ba336d93f4cde3cc2a5b9) |
 
 ## Onyx smoke test
 

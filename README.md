@@ -1,9 +1,8 @@
 # Season Ledger
 
-Season Ledger is a Gno-based match-result ledger. This repository currently
-contains the Stage 1 workspace and toolchain only. The codec, results, and
-qualification packages are intentionally empty placeholders; realm behavior is
-added in later stages.
+Season Ledger is a Gno-based match-result ledger. This repository contains the
+Gno codec, results, and qualification packages plus the local tooling that
+installs the pinned toolchain, archives round results, and runs the fixtures.
 
 ## Verified target
 
@@ -38,11 +37,16 @@ gno/
 tools/
   install_gno.sh             pinned release installer with checksum checks
   smoke_local.sh             fresh gnodev + two-signer deployment smoke test
+  localnode.py               shared synthetic gnodev harness
+  results_local.py           results lifecycle runner
+  archive_local.py           archive CLI runner
+  qualification_local.py     qualification runner with optional GnoWeb
+  seasonarchive.py           export, receipt, verify, and claim-args CLI
 fixtures/local/probe/        local MsgAddPackage deployer probe
 ```
 
 Each package has a `gnomod.toml` with `gno = "0.9"` and a `doc.gno` package
-declaration. No production logic is present yet.
+declaration.
 
 ## Toolchain install
 
@@ -142,6 +146,72 @@ export PATH="${XDG_CACHE_HOME:-$HOME/.cache}/seasonledger/gno-v1.8.1-rc.1/bin:$P
 gno test ./gno/...
 gno list ./...
 ```
+
+## Saving a receipt and claiming
+
+A sealed round keeps its match list only until it is pruned. Save the manifest
+and a receipt before that happens. These commands are exercised by
+`tools/qualification_local.py` and `tools/tests/test_archive.py` against a local
+`gnodev`.
+
+1. Export the sealed round and keep the manifest offline:
+
+   ```bash
+   python3 tools/seasonarchive.py export \
+     --rpc http://127.0.0.1:26657 --chain-id dev \
+     --producer gno.land/r/<namespace>/seasonresults/v1 \
+     --epoch 1 --out manifest.json
+   ```
+
+2. Build a receipt from the saved manifest copy (no RPC):
+
+   ```bash
+   python3 tools/seasonarchive.py receipt \
+     --manifest manifest.json --ordinal 0 --out receipt-0.json
+   ```
+
+3. Check the receipt against producer metadata while the RPC is available:
+
+   ```bash
+   python3 tools/seasonarchive.py verify \
+     --receipt receipt-0.json --rpc http://127.0.0.1:26657 \
+     --chain-id dev --producer gno.land/r/<namespace>/seasonresults/v1
+   ```
+
+4. Print the `Claim` arguments. This runs offline and checks the receipt domain:
+
+   ```bash
+   python3 tools/seasonarchive.py claim-args \
+     --receipt receipt-0.json --chain-id dev \
+     --producer gno.land/r/<namespace>/seasonresults/v1
+   ```
+
+   The output includes `destination: 2`, `winner: g1...`, and
+   `args_json: ["1","0","<record>","<proof>"]`.
+
+5. Send `Claim` with gnokey, passing the four `args_json` values in order:
+
+   ```bash
+   gnokey maketx call \
+     -pkgpath gno.land/r/<namespace>/seasonqualification/v1 \
+     -func Claim \
+     -args 1 -args 0 -args <record> -args <proof> \
+     -gas-wanted 100000000 -gas-fee 1000000ugnot -max-deposit 100000000ugnot \
+     -chainid dev -remote http://127.0.0.1:26657 -broadcast \
+     <key-name>
+   ```
+
+To inspect the pages on a phone-sized viewport, run the qualification fixture
+with a loopback web port:
+
+```bash
+python3 tools/qualification_local.py --web-port 8080
+```
+
+After its checks it prints the tested URLs for an open round, a pruned epoch,
+and a qualified player, then keeps `gnodev` and GnoWeb running until Ctrl+C.
+The qualified page has the form
+`http://127.0.0.1:8080/r/<namespace>/seasonqualification/v1:round/2/<player-address>`.
 
 ## Independent audit
 

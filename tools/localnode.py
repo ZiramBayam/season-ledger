@@ -58,11 +58,12 @@ def redact(text):
 class LocalNode:
     """One fresh loopback gnodev with disposable funded synthetic accounts."""
 
-    def __init__(self, work, chain_id, roles, *, grace=None):
+    def __init__(self, work, chain_id, roles, *, grace=None, web_port=None):
         self.work = Path(work)
         self.chain_id = chain_id
         self.roles = tuple(roles)
         self.grace = grace
+        self.web_port = web_port
         self.cache, self.gnoroot = resolve_toolchain()
         self.env = dict(os.environ, GNOROOT=str(self.gnoroot))
         self.gnokey = str(self.cache / "bin" / "gnokey")
@@ -120,13 +121,18 @@ class LocalNode:
 
     def start(self):
         self._log = (self.work / "node.log").open("w")
+        web = (
+            ["-no-web"]
+            if self.web_port is None
+            else ["-web-home", "/", "-web-listener", f"127.0.0.1:{self.web_port}"]
+        )
         try:
             self._node = subprocess.Popen(
                 [
                     str(self.cache / "bin" / "gnodev"), "local", "-root", str(self.gnoroot),
                     "-C", str(self.workspace), "-home", str(self.keys), "-chain-id", self.chain_id,
                     "-node-rpc-listener", f"127.0.0.1:{self.port}",
-                    "-balance-file", str(self.balances), "-no-web", "-no-watch", "-empty-blocks",
+                    "-balance-file", str(self.balances), "-no-watch", "-empty-blocks", *web,
                 ],
                 env=self.env, cwd=self.work, stdout=self._log, stderr=subprocess.STDOUT,
             )

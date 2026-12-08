@@ -12,11 +12,13 @@ Only synthetic loopback keys are used. Passwords and mnemonics are never
 printed. No Onyx transaction is signed.
 """
 
+import argparse
 import hashlib
 import json
 import os
 from pathlib import Path
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -81,9 +83,10 @@ def classify(cp):
     return "error", output
 
 
-def run(work):
+def run(work, *, web_port=None):
     node = LocalNode(
-        work, CHAIN_ID, ("operator", "player_a", "player_b", "outsider")
+        work, CHAIN_ID, ("operator", "player_a", "player_b", "outsider"),
+        web_port=web_port,
     )
     operator = node.accounts["operator"]
     player_a = node.accounts["player_a"]
@@ -406,14 +409,57 @@ def run(work):
             f"qualified: destination={epoch + 1} winner={player_a} state=1 event=1",
             flush=True,
         )
+
+        if web_port is not None:
+            node.call(producer, "Open", role="operator")
+            node.call(
+                producer, "Append", epoch + 1, "web-demo", player_b, player_a, 2,
+                role="operator",
+            )
         print("qualification runner: PASS", flush=True)
+
+        if web_port is not None:
+            host = f"http://127.0.0.1:{web_port}"
+            results_web = host + producer.removeprefix("gno.land")
+            qualification_web = host + qualification.removeprefix("gno.land")
+            print(f"web: open round {epoch + 1}: {results_web}", flush=True)
+            print(f"web: pruned round {epoch}: {results_web}:epoch/{epoch}", flush=True)
+            print(
+                f"web: qualified player: {qualification_web}"
+                f":round/{epoch + 1}/{player_a}",
+                flush=True,
+            )
+            print("web: GnoWeb is running; press Ctrl+C to stop.", flush=True)
+
+            def stop_hold(_signum, _frame):
+                raise KeyboardInterrupt
+
+            signal.signal(signal.SIGTERM, stop_hold)
+            try:
+                while True:
+                    time.sleep(1)
+            except KeyboardInterrupt:
+                pass
 
 
 def main():
+    parser = argparse.ArgumentParser(
+        description="Run the local qualification fixture on loopback."
+    )
+    parser.add_argument(
+        "--web-port", type=int, default=None,
+        help=(
+            "serve GnoWeb on this loopback port and keep the node running after "
+            "the fixture until Ctrl+C"
+        ),
+    )
+    args = parser.parse_args()
+    if args.web_port is not None and not 1 <= args.web_port <= 65535:
+        parser.error("--web-port must be between 1 and 65535")
     with tempfile.TemporaryDirectory(prefix="seasonledger-qualification-") as directory:
         work = Path(directory)
         try:
-            run(work)
+            run(work, web_port=args.web_port)
         except Exception:
             log = work / "node.log"
             if log.exists():

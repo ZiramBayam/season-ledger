@@ -4,6 +4,8 @@ Season Ledger is a Gno-based match-result ledger. This repository contains the
 Gno codec, results, and qualification packages plus the local tooling that
 installs the pinned toolchain, archives round results, and runs the fixtures.
 
+[Onyx demo video](https://github.com/ZiramBayam/season-ledger/releases/download/v1.0.0/season-ledger-onyx-demo.webm)
+
 ## Verified target
 
 | Item | Value |
@@ -408,6 +410,33 @@ python3 tools/seasonarchive.py verify --rpc "$rpc" --chain-id onyx-1 \
 
 The original receipt returns `status: valid`. The altered receipt returns
 `status: invalid` and exits with code 1.
+
+### Backup round
+
+Backup round 2 contains one canonical record, `backup-01`, from the same
+producer. The live epoch page is
+<https://onyx.testnets.gno.land/r/g1q7t8nj2uerseu8vv6l9sygr8rerm4xkwz23jve/seasonresults/v1:epoch/2>.
+Offline copies: [manifest](fixtures/onyx/epoch-2/manifest.json) and
+[receipt 0](fixtures/onyx/epoch-2/receipt-0.json). The manifest SHA-256 is
+`74c33e6fc48722c0d65a0575e1b74944395f851665a4b06a31999dfddab8f8c5`.
+
+Prune was confirmed at height 1723933:
+[`4c871664`](https://rpc.onyx.testnets.gno.land/tx?hash=0x4c87166418f0f7d7b62c77e7f7747cb25a921ecf3258c774634c377213ee778c)
+(`4c87166418f0f7d7b62c77e7f7747cb25a921ecf3258c774634c377213ee778c`).
+
+The receipt is for source epoch 2 and destination round 3. Its winner is
+`sl-winner` at `g1dps4d2glg48g98dk34llkzp8y84yjfz5eqgmly`; it was unclaimed
+when verified, and the owner must sign for that player. No claim is sent for
+this backup round.
+
+To verify the pruned receipt against `onyx-1`, run from the project root:
+
+```bash
+rpc=https://rpc.onyx.testnets.gno.land:443
+producer=gno.land/r/g1q7t8nj2uerseu8vv6l9sygr8rerm4xkwz23jve/seasonresults/v1
+python3 tools/seasonarchive.py verify --rpc "$rpc" --chain-id onyx-1 \
+  --producer "$producer" --receipt fixtures/onyx/epoch-2/receipt-0.json
+```
 
 ## Saving a receipt and claiming
 

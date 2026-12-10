@@ -517,6 +517,43 @@ This preview populates and claims its own fixture, so it does not need the
 manual variables above. The qualified page has the form
 `http://127.0.0.1:8080/r/<namespace>/seasonqualification/v1:round/2/<player-address>`.
 
+## Receipt portal (web)
+
+Run the read-only portal locally from the repository root:
+
+```bash
+python3 web/app.py
+```
+
+Then open:
+
+- <http://127.0.0.1:8787/round/1> (pruned round 1, smoke-01)
+- <http://127.0.0.1:8787/round/2> (pruned round 2, backup-01)
+
+The portal pins `chain_id=onyx-1`, the production Results producer, and the Onyx RPC in `web/app.py`. It only reads on-chain state; it does not sign or broadcast transactions. Receipt files selected for verification are sent to the local portal for proof checking and are not stored or logged.
+
+Reproduction checks:
+
+```bash
+# existing Python tests
+python3 -m unittest discover -s tools/tests -p 'test_*.py'
+
+# portal unit/HTTP tests (mocked RPC)
+python3 -m unittest web.test_app -v
+
+# live Onyx receipt verification (separate from mock checks; needs network access)
+python3 tools/seasonarchive.py verify --rpc https://rpc.onyx.testnets.gno.land:443 \
+  --chain-id onyx-1 \
+  --producer gno.land/r/g1q7t8nj2uerseu8vv6l9sygr8rerm4xkwz23jve/seasonresults/v1 \
+  --receipt fixtures/onyx/epoch-1/receipt-0.json
+python3 tools/seasonarchive.py verify --rpc https://rpc.onyx.testnets.gno.land:443 \
+  --chain-id onyx-1 \
+  --producer gno.land/r/g1q7t8nj2uerseu8vv6l9sygr8rerm4xkwz23jve/seasonresults/v1 \
+  --receipt fixtures/onyx/epoch-2/receipt-0.json
+```
+
+Manual browser flow (after starting the portal): open round 1, search `smoke-01`, download the receipt, then verify the downloaded file and the built-in valid/mutated examples. Repeat for `backup-01` on round 2. The mutated example should fail; valid examples/files should verify only when the pinned RPC is reachable.
+
 ## Independent audit
 
 1. Check `tools/install_gno.sh` pins against the release `CHECKSUMS.txt` and the

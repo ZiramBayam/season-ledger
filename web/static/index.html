@@ -1,0 +1,154 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Season Ledger — Receipt Portal</title>
+  <meta name="description" content="Find a match, download a receipt, and verify it against Season Ledger on-chain state.">
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+  <div class="page">
+    <header class="site-header">
+      <div class="brand">
+        <p class="eyebrow">Season Ledger</p>
+        <h1 class="site-title">Receipt portal</h1>
+        <p class="site-lede">Find a match in a sealed round, download its receipt, and verify the proof against on-chain Results state.</p>
+      </div>
+      <div class="trust-box" aria-label="Pinned trust anchor">
+        <p class="trust-label">Pinned read-only source</p>
+        <p class="trust-value"><span class="trust-k">Chain</span> <code id="cfg-chain">onyx-1</code></p>
+        <p class="trust-value"><span class="trust-k">Producer</span> <code id="cfg-producer" class="wrap">loading…</code></p>
+        <p class="trust-value"><span class="trust-k">RPC</span> <code id="cfg-rpc" class="wrap">loading…</code></p>
+      </div>
+    </header>
+
+    <main id="main" class="stack" tabindex="-1">
+      <section class="card" aria-labelledby="round-heading">
+        <div class="card-head">
+          <div>
+            <p class="section-kicker">Round</p>
+            <h2 id="round-heading">Round <span id="round-id">…</span></h2>
+          </div>
+          <div class="round-links" id="round-links">
+            <a class="pill-link" data-round-link="1" href="/round/1">Round 1</a>
+            <a class="pill-link" data-round-link="2" href="/round/2">Round 2</a>
+          </div>
+        </div>
+
+        <div id="round-status" class="status-panel" aria-live="polite">
+          <p class="muted">Loading round status from Onyx…</p>
+        </div>
+
+        <div class="meta-grid" id="round-meta" aria-label="Round metadata"></div>
+
+        <div class="actions-row">
+          <a id="gnoweb-link" class="text-link" href="#" target="_blank" rel="noopener noreferrer">Open this round on GnoWeb <span aria-hidden="true">↗</span></a>
+          <button id="refresh-round" type="button" class="button button-secondary">Refresh status</button>
+        </div>
+      </section>
+
+      <section class="card" aria-labelledby="find-heading">
+        <div class="card-head">
+          <div>
+            <p class="section-kicker">Find a match</p>
+            <h2 id="find-heading">Download a receipt</h2>
+            <p class="section-lede">Search by match ID in the trusted archive copy for this round. The receipt is built from the archived record and its Merkle proof.</p>
+          </div>
+        </div>
+
+        <div id="archive-status" class="notice" aria-live="polite">
+          <p class="muted">Checking archive availability…</p>
+        </div>
+
+        <form id="search-form" class="search-form" role="search">
+          <label class="field-label" for="match-id">Match ID</label>
+          <div class="search-row">
+            <input id="match-id" name="match-id" class="input" type="text" autocomplete="off" spellcheck="false" placeholder="e.g. smoke-01" inputmode="text">
+            <button type="submit" class="button">Find match</button>
+          </div>
+          <p class="field-hint">Exact match. Example: <button type="button" class="link-button" id="fill-smoke">smoke-01</button> (round 1) or <button type="button" class="link-button" id="fill-backup">backup-01</button> (round 2).</p>
+        </form>
+
+        <div id="search-result" class="result-block" aria-live="polite"></div>
+      </section>
+
+      <section class="card" aria-labelledby="verify-heading">
+        <div class="card-head">
+          <div>
+            <p class="section-kicker">Verify</p>
+            <h2 id="verify-heading">Verify a receipt</h2>
+            <p class="section-lede">Verification checks the receipt against the pinned Onyx Results state. It reads the on-chain root/count; it does not trust file names or this page's local archive.</p>
+          </div>
+        </div>
+
+        <div class="verify-grid">
+          <div class="verify-input">
+            <label class="field-label" for="receipt-text">Receipt JSON</label>
+            <textarea id="receipt-text" class="textarea" rows="10" spellcheck="false" placeholder='Paste a seasonledger-receipt-v1 JSON here'></textarea>
+            <div class="file-row">
+              <label class="button button-secondary file-label" for="receipt-file">
+                <span>Choose receipt file</span>
+                <input id="receipt-file" type="file" accept=".json,application/json">
+              </label>
+              <span id="file-name" class="file-name">No file selected</span>
+            </div>
+            <div class="actions-row">
+              <button id="verify-button" type="button" class="button">Verify receipt</button>
+              <button id="clear-button" type="button" class="button button-tertiary">Clear</button>
+            </div>
+            <p class="field-hint">The receipt is sent to the local portal only for verification and is not stored or logged.</p>
+          </div>
+
+          <div class="verify-examples">
+            <p class="field-label">Examples</p>
+            <p class="field-hint">Both examples run through the same verifier.</p>
+            <div class="example-list">
+              <div class="example-item">
+                <div>
+                  <p class="example-name">Valid receipt</p>
+                  <p class="example-desc">Round 1, ordinal 0 (smoke-01). Expected to verify when RPC is reachable.</p>
+                </div>
+                <div class="example-actions">
+                  <button type="button" class="button button-secondary" data-example="valid-r1-ordinal-0" data-action="load">Load</button>
+                  <button type="button" class="button button-tertiary" data-example="valid-r1-ordinal-0" data-action="verify">Verify example</button>
+                </div>
+              </div>
+              <div class="example-item">
+                <div>
+                  <p class="example-name">Mutated receipt</p>
+                  <p class="example-desc">Round 1, ordinal 0 with a tampered match ID. Expected to fail verification.</p>
+                </div>
+                <div class="example-actions">
+                  <button type="button" class="button button-secondary" data-example="mutated-r1-ordinal-0" data-action="load">Load</button>
+                  <button type="button" class="button button-tertiary" data-example="mutated-r1-ordinal-0" data-action="verify">Verify example</button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div id="verify-result" class="result-block" aria-live="polite"></div>
+      </section>
+
+      <section class="card card-muted" aria-labelledby="notes-heading">
+        <p class="section-kicker">What this means</p>
+        <h2 id="notes-heading">Verification states</h2>
+        <ul class="notes-list">
+          <li><strong>Valid proof</strong>: the receipt's record and Merkle proof match the on-chain root for the verified epoch. It proves inclusion in that round's committed results.</li>
+          <li><strong>Invalid</strong>: the receipt is malformed, has the wrong domain, or its proof does not match on-chain state.</li>
+          <li><strong>Not verifiable / not found</strong>: the epoch is missing or not sealed/pruned in a verifiable state.</li>
+          <li><strong>RPC unavailable</strong>: the portal cannot reach the pinned RPC right now, so it cannot confirm or deny the proof.</li>
+          <li><strong>Eligibility</strong> is separate. A draw can verify but is not qualification-eligible. Claim replay/signer rules are enforced by the qualification realm.</li>
+        </ul>
+      </section>
+    </main>
+
+    <footer class="site-footer">
+      <p>Read-only portal. No wallet, no signing, no broadcast. Built for the Season Ledger v1 Onyx demo.</p>
+    </footer>
+  </div>
+  <script src="/app.js"></script>
+</body>
+</html>

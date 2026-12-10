@@ -57,6 +57,21 @@ def _json_bytes(obj: dict) -> bytes:
     return (json.dumps(obj, ensure_ascii=False, separators=(",", ":"), sort_keys=True) + "\n").encode("utf-8")
 
 
+def _epoch_text(value):
+    """Epoch is int64 on-chain; keep it an exact decimal string in JSON for JS."""
+    return None if value is None else str(value)
+
+
+def _parse_route_uint(value: str, name: str, minimum: int, maximum: int) -> int:
+    """Validate an ASCII decimal route segment before converting it to int."""
+    if not value or len(value) > 19 or not value.isascii() or not value.isdigit():
+        raise PortalError("invalid", f"{name} must be an ASCII decimal integer.", 400)
+    number = int(value, 10)
+    if number < minimum or number > maximum:
+        raise PortalError("invalid", f"{name} is out of range.", 400)
+    return number
+
+
 def _client() -> archive.Archive:
     return archive.Archive(archive.RpcClient(RPC_URL, retries=RPC_RETRIES, timeout=RPC_TIMEOUT), CHAIN_ID, PRODUCER)
 
@@ -77,9 +92,13 @@ def _meta_dict(meta: archive.EpochMeta) -> dict:
 def _load_trusted_manifest(epoch: int, meta: archive.EpochMeta) -> dict:
     """Load a known local fixture manifest only when it matches on-chain metadata."""
     path = ROUND_MANIFESTS.get(epoch)
-    if path is None or not path.is_file():
+    if path is None:
         raise PortalError("archive_unavailable", "Trusted archive copy is not available for this round.", 404)
-    raw = path.read_bytes()
+    try:
+        with open(path, "rb") as handle:
+            raw = handle.read(codec.MANIFEST_MAX_BYTES + 1)
+    except OSError as exc:
+        raise PortalError("archive_unavailable", f"Trusted archive copy could not be read: {exc}", 404)
     if len(raw) > codec.MANIFEST_MAX_BYTES:
         raise PortalError("archive_unavailable", "Trusted archive copy exceeds the manifest size limit.", 404)
     digest = codec.manifest_digest_hex(raw)
@@ -107,27 +126,24 @@ def _load_trusted_manifest(epoch: int, meta: archive.EpochMeta) -> dict:
             "Local archive copy does not match on-chain round metadata; receipt download is disabled.",
             409,
         )
-    # Recompute root from manifest records as a final local check.
-    computed = codec.compute_root([codec.decode_hex(r) for r in manifest["records"]]).hex()
-    if computed != meta.root:
+    # parse_manifest_json already re-derives the Merkle root from the records and
+    # rejects a mismatch with the manifest's root field.
+    if manifest["root"] != meta.root:
         raise PortalError("archive_unavailable", "Local archive copy root mismatch.", 409)
     return {"manifest": manifest, "digest": digest, "bytes": raw}
 
 
 def _record_view(manifest: dict) -> list[dict]:
-    rows = []
-    for record_hex in manifest["records"]:
-        rec = codec.decode_record(codec.decode_hex(record_hex))
-        rows.append(
-            {
-                "ordinal": rec.ordinal,
-                "match_id": rec.match_id,
-                "player_a": rec.player_a,
-                "player_b": rec.player_b,
-                "outcome": rec.outcome,
-            }
-        )
-    return rows
+    return [
+        {
+            "ordinal": rec.ordinal,
+            "match_id": rec.match_id,
+            "player_a": rec.player_a,
+            "player_b": rec.player_b,
+            "outcome": rec.outcome,
+        }
+        for rec in manifest["_decoded"]
+    ]
 
 
 def round_payload(epoch: int) -> dict:
@@ -196,7 +212,7 @@ def receipt_payload(epoch: int, ordinal: int) -> tuple[dict, bytes]:
     record = receipt["_record"]
     info = {
         "status": "ok",
-        "epoch": epoch,
+        "epoch": str(epoch),
         "ordinal": ordinal,
         "match_id": record.match_id,
         "filename": f"seasonledger-epoch-{epoch}-ordinal-{ordinal}-receipt.json",
@@ -233,7 +249,7 @@ def verify_receipt_text(text: str) -> dict:
         return {
             "status": "invalid",
             "message": "Receipt domain does not match the pinned chain/producer.",
-            "verified_epoch": receipt.get("epoch"),
+            "verified_epoch": _epoch_text(receipt.get("epoch")),
             "receipt_chain_id": receipt.get("chain_id"),
             "receipt_producer": receipt.get("producer"),
         }
@@ -250,25 +266,25 @@ def verify_receipt_text(text: str) -> dict:
         return {
             "status": "epoch_missing",
             "message": str(exc),
-            "verified_epoch": receipt["epoch"],
+            "verified_epoch": _epoch_text(receipt["epoch"]),
         }
     except archive.EpochNotSealed as exc:
         return {
             "status": "not_verifiable",
             "message": str(exc),
-            "verified_epoch": receipt["epoch"],
+            "verified_epoch": _epoch_text(receipt["epoch"]),
         }
     except archive.RpcUnavailable as exc:
         return {
             "status": "rpc_unavailable",
             "message": str(exc),
-            "verified_epoch": receipt["epoch"],
+            "verified_epoch": _epoch_text(receipt["epoch"]),
         }
     except (archive.InvalidData, codec.CodecError) as exc:
         return {
             "status": "invalid",
             "message": str(exc),
-            "verified_epoch": receipt["epoch"],
+            "verified_epoch": _epoch_text(receipt["epoch"]),
         }
 
     record = receipt["_record"]
@@ -278,7 +294,7 @@ def verify_receipt_text(text: str) -> dict:
     return {
         "status": "valid",
         "message": "Proof matches the on-chain root for the verified epoch. This confirms inclusion; it does not by itself mean the receipt is still claim-eligible.",
-        "verified_epoch": result.epoch,
+        "verified_epoch": _epoch_text(result.epoch),
         "epoch_status": result.epoch_status,
         "ordinal": result.ordinal,
         "count": result.count,
@@ -374,16 +390,6 @@ class PortalHandler(BaseHTTPRequestHandler):
             raise PortalError("invalid", f"Request body exceeds {limit} bytes.", 413)
         return self.rfile.read(size)
 
-    def _parse_json_body(self) -> dict:
-        raw = self._read_body()
-        try:
-            obj = json.loads(raw.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-            raise PortalError("invalid", f"Invalid JSON body: {exc.msg if isinstance(exc, json.JSONDecodeError) else exc}", 400)
-        if not isinstance(obj, dict):
-            raise PortalError("invalid", "JSON body must be an object.", 400)
-        return obj
-
     def _serve_static(self, path: str) -> None:
         # only serve known files from STATIC_DIR
         name = path.lstrip("/")
@@ -418,13 +424,11 @@ class PortalHandler(BaseHTTPRequestHandler):
         parts = [p for p in path.split("/") if p]
         if len(parts) == 2 and parts[0] == "round":
             # SPA route
-            if not parts[1].isdigit():
-                raise PortalError("invalid", "Round id must be a positive integer.", 400)
+            _parse_route_uint(parts[1], "Round id", 1, codec.MAX_EPOCH)
             return self._serve_static("index.html")
         if len(parts) == 3 and parts[0] == "api" and parts[1] == "round":
-            if not parts[2].isdigit():
-                raise PortalError("invalid", "Round id must be a positive integer.", 400)
-            return self._send_json(200, round_payload(int(parts[2])))
+            epoch = _parse_route_uint(parts[2], "Round id", 1, codec.MAX_EPOCH)
+            return self._send_json(200, round_payload(epoch))
         if len(parts) == 4 and parts[0] == "api" and parts[1] == "example":
             # /api/example/<name>/receipt
             name = parts[2]
@@ -437,12 +441,10 @@ class PortalHandler(BaseHTTPRequestHandler):
                 "Content-Disposition": f'attachment; filename="{name_part}.json"'
             })
         if len(parts) == 6 and parts[0] == "api" and parts[1] == "round" and parts[3] == "receipt":
-            if not parts[2].isdigit() or not parts[4].isdigit():
-                raise PortalError("invalid", "Round/ordinal must be integers.", 400)
-            epoch = int(parts[2])
-            ordinal = int(parts[4])
             if parts[5] != "download":
                 raise PortalError("not_found", "Not found.", 404)
+            epoch = _parse_route_uint(parts[2], "Round id", 1, codec.MAX_EPOCH)
+            ordinal = _parse_route_uint(parts[4], "Ordinal", 0, codec.MAX_LEAF_COUNT - 1)
             info, receipt_bytes = receipt_payload(epoch, ordinal)
             return self._send(200, receipt_bytes, "application/json; charset=utf-8", {
                 "Content-Disposition": f'attachment; filename="{info["filename"]}"'
@@ -452,14 +454,13 @@ class PortalHandler(BaseHTTPRequestHandler):
 
     def _route_post(self, path: str):
         if path == "/api/verify":
-            obj = self._parse_json_body()
-            receipt_text = obj.get("receipt_text")
-            if not isinstance(receipt_text, str):
-                raise PortalError("invalid", "receipt_text must be a string.", 400)
+            raw = self._read_body()
+            try:
+                receipt_text = raw.decode("utf-8")
+            except UnicodeDecodeError:
+                raise PortalError("invalid", "Receipt body must be valid UTF-8.", 400)
             # do not store/log receipt_text
-            result = verify_receipt_text(receipt_text)
-            status = 200
-            return self._send_json(status, result)
+            return self._send_json(200, verify_receipt_text(receipt_text))
 
         if path.startswith("/api/example/") and path.endswith("/verify"):
             parts = [p for p in path.split("/") if p]

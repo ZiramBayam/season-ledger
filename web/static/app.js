@@ -13,9 +13,14 @@
   const fileNameEl = $("file-name");
   const gnowebLink = $("gnoweb-link");
 
-  let currentRound = 1;
+  let currentRound = "1";
   let roundData = null;
   let config = null;
+  // Monotonic counters: only the newest round load / receipt action may render.
+  let roundSeq = 0;
+  let receiptSeq = 0;
+
+  const INT64_MAX = "9223372036854775807";
 
   function esc(s) {
     return String(s)
@@ -26,17 +31,34 @@
       .replace(/'/g, "&#39;");
   }
 
+  // Epochs are int64 on-chain. Validate the ASCII decimal text, length and
+  // bounds before any conversion, and keep the canonical value as a string.
+  function decimalGreater(a, b) {
+    if (a.length !== b.length) return a.length > b.length;
+    return a > b;
+  }
+
+  function parseRouteId(raw, minimum, maximum) {
+    if (!/^[0-9]+$/.test(raw) || raw.length > 19) return null;
+    const value = raw.replace(/^0+(?=\d)/, "");
+    const max = String(maximum);
+    if (value.length > 19 || decimalGreater(value, max)) return null;
+    const min = String(minimum);
+    if (decimalGreater(min, value)) return null;
+    return value;
+  }
+
   function getRoundFromPath() {
-    const m = window.location.pathname.match(/^\/round\/(\d+)\/?$/);
-    if (m) return parseInt(m[1], 10);
+    const m = window.location.pathname.match(/^\/round\/([0-9]+)\/?$/);
+    if (m) return parseRouteId(m[1], 1, INT64_MAX);
     const q = new URLSearchParams(window.location.search).get("round");
-    if (q && /^\d+$/.test(q)) return parseInt(q, 10);
-    return 1;
+    if (q !== null) return parseRouteId(q, 1, INT64_MAX);
+    return "1";
   }
 
   function setActiveRoundLink(epoch) {
     document.querySelectorAll("[data-round-link]").forEach((a) => {
-      const n = parseInt(a.getAttribute("data-round-link"), 10);
+      const n = a.getAttribute("data-round-link");
       if (n === epoch) a.setAttribute("aria-current", "page");
       else a.removeAttribute("aria-current");
     });
@@ -165,17 +187,31 @@
   }
 
   async function loadRound(epoch) {
+    const seq = ++roundSeq;
+    // Never let an older round's state or links survive a new navigation.
+    roundData = null;
+    roundMetaEl.innerHTML = '';
+    gnowebLink.href = '#';
+    searchResultEl.innerHTML = '';
+    if (epoch === null) {
+      roundIdEl.textContent = '?';
+      setActiveRoundLink(null);
+      roundStatusEl.innerHTML = statusPanel('bad', 'Invalid round link', 'Round IDs are positive 64-bit decimal integers.');
+      archiveStatusEl.innerHTML = notice('warn', 'Archive unavailable', 'Fix the round link before archive status can be loaded.');
+      return;
+    }
     currentRound = epoch;
-    roundIdEl.textContent = String(epoch);
+    roundIdEl.textContent = epoch;
     setActiveRoundLink(epoch);
     roundStatusEl.innerHTML = '<p class="loading-line">Loading round status from Onyx…</p>';
     archiveStatusEl.innerHTML = '<p class="loading-line">Checking archive availability…</p>';
-    searchResultEl.innerHTML = '';
     try {
       const { data } = await fetchJson('/api/round/' + encodeURIComponent(epoch));
+      if (seq !== roundSeq) return;
       if (data.status !== 'ok') throw data;
       renderRound(data);
     } catch (e) {
+      if (seq !== roundSeq) return;
       roundData = null;
       renderRoundError(e.data || e);
     }
@@ -314,42 +350,53 @@
   }
 
   async function verifyText(text) {
+    const seq = ++receiptSeq;
     verifyResultEl.innerHTML = '<p class="loading-line">Verifying against pinned Onyx state…</p>';
     try {
+      // The raw receipt is the request body; do not wrap it in JSON.
       const { data } = await fetchJson('/api/verify', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ receipt_text: text }),
+        headers: { 'Content-Type': 'application/json; charset=utf-8' },
+        body: text,
       });
+      if (seq !== receiptSeq) return null;
       renderVerifyResult(data);
       return data;
     } catch (e) {
+      if (seq !== receiptSeq) return null;
       renderVerifyResult({ status: 'rpc_unavailable', message: (e && e.message) || 'Could not contact the local portal.', verified_epoch: null });
       return null;
     }
   }
 
   async function verifyExample(name) {
+    const seq = ++receiptSeq;
     verifyResultEl.innerHTML = '<p class="loading-line">Running example through verifier…</p>';
     try {
       const { data } = await fetchJson('/api/example/' + encodeURIComponent(name) + '/verify', { method: 'POST' });
+      if (seq !== receiptSeq) return null;
       renderVerifyResult(data);
       return data;
     } catch (e) {
+      if (seq !== receiptSeq) return null;
       renderVerifyResult({ status: 'rpc_unavailable', message: (e && e.message) || 'Could not contact the local portal.', verified_epoch: null });
       return null;
     }
   }
 
   async function loadExample(name) {
+    const seq = ++receiptSeq;
     try {
       const { data } = await fetchJson('/api/examples');
+      if (seq !== receiptSeq) return;
       const ex = (data.examples || []).find((x) => x.name === name);
       if (!ex) throw new Error('Example not found');
       receiptText.value = ex.receipt_text;
       fileNameEl.textContent = ex.label + ' (loaded)';
+      verifyResultEl.innerHTML = '';
       receiptText.focus();
     } catch (e) {
+      if (seq !== receiptSeq) return;
       verifyResultEl.innerHTML = notice('bad', 'Could not load example', e && e.message ? e.message : 'Unknown error');
     }
   }
@@ -374,8 +421,9 @@
     $("fill-backup").addEventListener('click', () => { matchInput.value = 'backup-01'; matchInput.focus(); });
 
     $("verify-button").addEventListener('click', async () => {
-      const text = receiptText.value.trim();
-      if (!text) {
+      const text = receiptText.value;
+      if (!text.trim()) {
+        ++receiptSeq;
         verifyResultEl.innerHTML = notice('warn', 'No receipt to verify', 'Paste receipt JSON or choose a file first.');
         receiptText.focus();
         return;
@@ -383,7 +431,14 @@
       await verifyText(text);
     });
 
+    // Any manual edit invalidates an in-flight verification and its old result.
+    receiptText.addEventListener('input', () => {
+      ++receiptSeq;
+      verifyResultEl.innerHTML = '';
+    });
+
     $("clear-button").addEventListener('click', () => {
+      ++receiptSeq;
       receiptText.value = '';
       fileNameEl.textContent = 'No file selected';
       verifyResultEl.innerHTML = '';
@@ -392,14 +447,26 @@
     });
 
     $("receipt-file").addEventListener('change', async (e) => {
+      const seq = ++receiptSeq;
       const file = e.target.files && e.target.files[0];
       if (!file) return;
       fileNameEl.textContent = file.name;
+      receiptText.value = '';
+      verifyResultEl.innerHTML = '';
       if (file.size > 4 * 1024) {
-        verifyResultEl.innerHTML = notice('bad', 'File too large', 'Receipt files are limited to 4 KiB.');
+        e.target.value = '';
+        verifyResultEl.innerHTML = notice('bad', 'File too large', 'Receipt files are limited to 4 KiB (4096 bytes). Choose a smaller file or paste the receipt.');
         return;
       }
-      const text = await file.text();
+      let text;
+      try {
+        text = await file.text();
+      } catch (_) {
+        if (seq !== receiptSeq) return;
+        verifyResultEl.innerHTML = notice('bad', 'Could not read file', 'The selected file could not be read. Choose another file or paste the receipt.');
+        return;
+      }
+      if (seq !== receiptSeq) return;
       receiptText.value = text;
     });
 
@@ -419,7 +486,7 @@
 
     document.querySelectorAll('[data-round-link]').forEach((a) => {
       a.addEventListener('click', (e) => {
-        const epoch = parseInt(a.getAttribute('data-round-link'), 10);
+        const epoch = a.getAttribute('data-round-link');
         if (!epoch) return;
         e.preventDefault();
         history.pushState({}, '', '/round/' + epoch);

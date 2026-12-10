@@ -1,5 +1,6 @@
 import io
 import json
+import tempfile
 import threading
 import unittest
 from pathlib import Path
@@ -59,6 +60,18 @@ def fake_archive(meta_obj, network=CHAIN):
     return a
 
 
+class ReadSpy(io.BytesIO):
+    """File-like object that records the size of each read request."""
+
+    def __init__(self, data):
+        super().__init__(data)
+        self.read_sizes = []
+
+    def read(self, size=-1):
+        self.read_sizes.append(size)
+        return super().read(size)
+
+
 class PortalUnitTests(unittest.TestCase):
     def test_round_payload_pruned_epoch1_has_records_from_trusted_manifest(self):
         with mock.patch.object(app, '_client', return_value=fake_archive(meta(1, 'pruned'))):
@@ -96,6 +109,43 @@ class PortalUnitTests(unittest.TestCase):
         self.assertEqual(payload['archive']['status'], 'archive_unavailable')
         self.assertIn('not available', payload['archive']['message'].lower())
 
+    def test_manifest_read_is_bounded_before_size_check(self):
+        spy = ReadSpy(b'x' * (codec.MANIFEST_MAX_BYTES + 100))
+        parsed = archive.parse_epoch_meta(1, meta(1, 'pruned'))
+        with mock.patch('builtins.open', return_value=spy):
+            with self.assertRaises(app.PortalError) as ctx:
+                app._load_trusted_manifest(1, parsed)
+        self.assertEqual(ctx.exception.status, 'archive_unavailable')
+        self.assertEqual(spy.read_sizes, [codec.MANIFEST_MAX_BYTES + 1])
+
+    def test_manifest_oversized_file_is_rejected(self):
+        parsed = archive.parse_epoch_meta(1, meta(1, 'pruned'))
+        with tempfile.NamedTemporaryFile() as tmp:
+            tmp.write(b'x' * (codec.MANIFEST_MAX_BYTES + 1))
+            tmp.flush()
+            with mock.patch.dict(app.ROUND_MANIFESTS, {1: Path(tmp.name)}):
+                with self.assertRaises(app.PortalError) as ctx:
+                    app._load_trusted_manifest(1, parsed)
+        self.assertEqual(ctx.exception.status, 'archive_unavailable')
+        self.assertIn('size limit', ctx.exception.message)
+
+    def test_manifest_read_error_degrades_to_archive_unavailable(self):
+        parsed = archive.parse_epoch_meta(1, meta(1, 'pruned'))
+        with mock.patch('builtins.open', side_effect=OSError('denied')):
+            with self.assertRaises(app.PortalError) as ctx:
+                app._load_trusted_manifest(1, parsed)
+        self.assertEqual(ctx.exception.status, 'archive_unavailable')
+
+    def test_manifest_read_error_does_not_block_receipt_verification(self):
+        receipt = Path('fixtures/onyx/epoch-1/receipt-0.json').read_text(encoding='utf-8')
+        missing = Path('/nonexistent/seasonledger-manifest.json')
+        with mock.patch.dict(app.ROUND_MANIFESTS, {1: missing}), \
+             mock.patch.object(app, '_client', return_value=fake_archive(meta(1, 'pruned'))):
+            payload = app.round_payload(1)
+            result = app.verify_receipt_text(receipt)
+        self.assertEqual(payload['archive']['status'], 'archive_unavailable')
+        self.assertEqual(result['status'], 'valid')
+
     def test_receipt_payload_builds_from_real_ordinal(self):
         with mock.patch.object(app, '_client', return_value=fake_archive(meta(1, 'pruned'))):
             info, receipt_bytes = app.receipt_payload(1, 0)
@@ -120,7 +170,7 @@ class PortalUnitTests(unittest.TestCase):
         with mock.patch.object(app, '_client', return_value=fake_archive(meta(1, 'pruned'))):
             result = app.verify_receipt_text(receipt)
         self.assertEqual(result['status'], 'valid')
-        self.assertEqual(result['verified_epoch'], 1)
+        self.assertEqual(result['verified_epoch'], '1')
         self.assertEqual(result['epoch_status'], 'pruned')
         self.assertEqual(result['match_id'], 'smoke-01')
 
@@ -129,7 +179,7 @@ class PortalUnitTests(unittest.TestCase):
         with mock.patch.object(app, '_client', return_value=fake_archive(meta(1, 'pruned'))):
             result = app.verify_receipt_text(receipt)
         self.assertEqual(result['status'], 'invalid')
-        self.assertEqual(result['verified_epoch'], 1)
+        self.assertEqual(result['verified_epoch'], '1')
 
     def test_verify_wrong_domain_receipt(self):
         receipt = json.loads(Path('fixtures/onyx/epoch-1/receipt-0.json').read_text(encoding='utf-8'))
@@ -157,7 +207,7 @@ class PortalUnitTests(unittest.TestCase):
         with mock.patch.object(app, '_client', return_value=Bad()):
             result = app.verify_receipt_text(receipt)
         self.assertEqual(result['status'], 'rpc_unavailable')
-        self.assertEqual(result['verified_epoch'], 1)
+        self.assertEqual(result['verified_epoch'], '1')
 
     def test_verify_epoch_missing(self):
         receipt = Path('fixtures/onyx/epoch-1/receipt-0.json').read_text(encoding='utf-8')
@@ -239,6 +289,21 @@ class PortalHTTPTests(unittest.TestCase):
         except urllib.error.HTTPError as e:
             return e.code, json.loads(e.read())
 
+    def post_raw(self, path, body):
+        import urllib.request
+        if isinstance(body, str):
+            body = body.encode('utf-8')
+        req = urllib.request.Request(
+            f'http://127.0.0.1:{self.port}{path}',
+            data=body,
+            headers={'Content-Type': 'application/json; charset=utf-8'},
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=5) as r:
+                return r.status, json.loads(r.read())
+        except urllib.error.HTTPError as e:
+            return e.code, json.loads(e.read())
+
     def test_index(self):
         status, ctype, body = self.get('/round/1')
         self.assertEqual(status, 200)
@@ -259,6 +324,30 @@ class PortalHTTPTests(unittest.TestCase):
         data = json.loads(body)
         self.assertEqual(data['records'][0]['match_id'], 'smoke-01')
 
+    def test_round_api_rejects_invalid_route_ids(self):
+        for path in ('/api/round/0', '/api/round/abc', '/api/round/9223372036854775808', '/api/round/%D9%A1'):
+            status, ctype, body = self.get(path)
+            self.assertEqual(status, 400, path)
+            self.assertEqual(json.loads(body)['status'], 'invalid', path)
+
+    def test_route_uint_rejects_non_ascii_digits_before_conversion(self):
+        with self.assertRaises(app.PortalError) as ctx:
+            app._parse_route_uint('١٢', 'Round id', 1, codec.MAX_EPOCH)
+        self.assertEqual(ctx.exception.status, 'invalid')
+
+    def test_round_api_accepts_int64_max_as_decimal_string(self):
+        epoch = codec.MAX_EPOCH
+        with mock.patch.object(app, '_client', return_value=fake_archive(meta(epoch, 'pruned'))):
+            status, ctype, body = self.get(f'/api/round/{epoch}')
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body)['round']['epoch'], str(epoch))
+
+    def test_download_rejects_invalid_route_ids(self):
+        for path in ('/api/round/0/receipt/0/download', '/api/round/1/receipt/32/download'):
+            status, ctype, body = self.get(path)
+            self.assertEqual(status, 400, path)
+            self.assertEqual(json.loads(body)['status'], 'invalid', path)
+
     def test_download_receipt(self):
         with mock.patch.object(app, '_client', return_value=fake_archive(meta(1, 'pruned'))):
             status, ctype, body = self.get('/api/round/1/receipt/0/download')
@@ -278,14 +367,37 @@ class PortalHTTPTests(unittest.TestCase):
     def test_verify_endpoint_valid(self):
         receipt = Path('fixtures/onyx/epoch-1/receipt-0.json').read_text(encoding='utf-8')
         with mock.patch.object(app, '_client', return_value=fake_archive(meta(1, 'pruned'))):
-            status, data = self.post_json('/api/verify', {'receipt_text': receipt})
+            status, data = self.post_raw('/api/verify', receipt)
         self.assertEqual(status, 200)
         self.assertEqual(data['status'], 'valid')
+        self.assertEqual(data['verified_epoch'], '1')
+
+    def test_verify_endpoint_accepts_4096_byte_raw_receipt(self):
+        receipt = Path('fixtures/onyx/epoch-1/receipt-0.json').read_text(encoding='utf-8')
+        padded = receipt + ' ' * (codec.RECEIPT_MAX_BYTES - len(receipt.encode('utf-8')))
+        self.assertEqual(len(padded.encode('utf-8')), codec.RECEIPT_MAX_BYTES)
+        with mock.patch.object(app, '_client', return_value=fake_archive(meta(1, 'pruned'))):
+            status, data = self.post_raw('/api/verify', padded)
+        self.assertEqual(status, 200)
+        self.assertEqual(data['status'], 'valid')
+
+    def test_verify_endpoint_rejects_oversized_raw_receipt(self):
+        receipt = Path('fixtures/onyx/epoch-1/receipt-0.json').read_text(encoding='utf-8')
+        too_big = receipt + ' ' * (codec.RECEIPT_MAX_BYTES + 1 - len(receipt.encode('utf-8')))
+        with mock.patch.object(app, '_client', return_value=fake_archive(meta(1, 'pruned'))):
+            status, data = self.post_raw('/api/verify', too_big)
+        self.assertEqual(status, 413)
+        self.assertEqual(data['status'], 'invalid')
+
+    def test_verify_endpoint_rejects_non_utf8_body(self):
+        status, data = self.post_raw('/api/verify', b'\xff\xfe')
+        self.assertEqual(status, 400)
+        self.assertEqual(data['status'], 'invalid')
 
     def test_verify_endpoint_mutated(self):
         receipt = Path('fixtures/onyx/epoch-1/receipt-mutated.json').read_text(encoding='utf-8')
         with mock.patch.object(app, '_client', return_value=fake_archive(meta(1, 'pruned'))):
-            status, data = self.post_json('/api/verify', {'receipt_text': receipt})
+            status, data = self.post_raw('/api/verify', receipt)
         self.assertEqual(status, 200)
         self.assertEqual(data['status'], 'invalid')
 
@@ -295,7 +407,7 @@ class PortalHTTPTests(unittest.TestCase):
             def __init__(self): pass
             def verify(self, *a, **k): raise archive.RpcUnavailable('down')
         with mock.patch.object(app, '_client', return_value=Bad()):
-            status, data = self.post_json('/api/verify', {'receipt_text': receipt})
+            status, data = self.post_raw('/api/verify', receipt)
         self.assertEqual(status, 200)
         self.assertEqual(data['status'], 'rpc_unavailable')
 
